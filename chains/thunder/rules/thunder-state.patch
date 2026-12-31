@@ -1,0 +1,113 @@
+diff -ru a/src/state/block.rs b/src/state/block.rs
+--- a/src/state/block.rs
++++ b/src/state/block.rs
+@@ -117,8 +117,7 @@
+         return Err(err);
+     }
+     {
+-        use rayon::prelude::ParallelSliceMut;
+-        all_input_keys.par_sort_unstable();
++        all_input_keys.sort_unstable();
+         if all_input_keys.windows(2).any(|w| w[0] == w[1]) {
+             return Err(Error::UtxoDoubleSpent);
+         }
+@@ -163,7 +162,7 @@
+         }
+     }
+     let () =
+-        authorization::verify_authorizations(batch_verification_ctxt, body)?;
++        crate::seq::verify_authorizations(batch_verification_ctxt, body)?;
+     // Withdrawal bundles are constructed after the block's
+     // transactions, and the header roots commit to the
+     // post-construction accumulator: simulate the construction here.
+@@ -414,8 +413,7 @@
+     }
+     // Sort and check for duplicate outpoints (double-spend detection)
+     {
+-        use rayon::prelude::ParallelSliceMut;
+-        all_input_keys.par_sort_unstable();
++        all_input_keys.sort_unstable();
+         if all_input_keys.windows(2).any(|w| w[0] == w[1]) {
+             return Err(Error::UtxoDoubleSpent);
+         }
+@@ -434,7 +432,7 @@
+         }
+     }
+     let () =
+-        authorization::verify_authorizations(batch_verification_context, body)?;
++        crate::seq::verify_authorizations(batch_verification_context, body)?;
+     // Check root consistency without committing to DB
+     let () = accumulator.apply_diff(accumulator_diff)?;
+     let roots: Vec<UtreexoNodeHash> = accumulator.get_roots();
+diff -ru a/src/state/mod.rs b/src/state/mod.rs
+--- a/src/state/mod.rs
++++ b/src/state/mod.rs
+@@ -3,7 +3,7 @@
+ use std::collections::{HashMap, HashSet};
+ 
+ use fallible_iterator::FallibleIterator as _;
+-use heed::types::SerdeBincode;
++use sneed::SerdeBincode;
+ use sneed::{
+     DatabaseUnique, RoTxn, RwTxn, UnitKey,
+     db::error::{self as db_error, Error as DbError},
+@@ -25,12 +25,11 @@
+         state::WithdrawalBundleInfo,
+         transaction::outpoint::{COINBASE_MATURITY, DEPOSIT_MATURITY},
+     },
+-    util::Watchable,
+ };
+ 
+ mod block;
+ mod error;
+-mod rollback;
++pub mod rollback;
+ mod two_way_peg_data;
+ 
+ pub use error::Error;
+@@ -69,18 +68,18 @@
+     pub deposit_mainchain_height:
+         DatabaseUnique<SerdeBincode<bitcoin::Txid>, SerdeBincode<u32>>,
+     /// Dropped pending withdrawal bundles (most recent last)
+-    dropped_withdrawal_bundles:
++    pub dropped_withdrawal_bundles:
+         DatabaseUnique<UnitKey, SerdeBincode<RollBack<M6id>>>,
+     /// Current height
+-    height: DatabaseUnique<UnitKey, SerdeBincode<u32>>,
++    pub height: DatabaseUnique<UnitKey, SerdeBincode<u32>>,
+     /// Latest failed (known) withdrawal bundle
+-    latest_failed_withdrawal_bundle:
++    pub latest_failed_withdrawal_bundle:
+         DatabaseUnique<UnitKey, SerdeBincode<RollBack<M6id>>>,
+     /// Pending withdrawal bundle. MUST exist in withdrawal_bundles
+     pub pending_withdrawal_bundle: DatabaseUnique<UnitKey, SerdeBincode<M6id>>,
+     pub stxos: DatabaseUnique<OutPointKey, SerdeBincode<SpentOutput>>,
+     /// Current tip
+-    tip: DatabaseUnique<UnitKey, SerdeBincode<BlockHash>>,
++    pub tip: DatabaseUnique<UnitKey, SerdeBincode<BlockHash>>,
+     pub utreexo_accumulator: DatabaseUnique<UnitKey, SerdeBincode<Accumulator>>,
+     pub utxos: DatabaseUnique<OutPointKey, SerdeBincode<Output>>,
+     _version: DatabaseUnique<UnitKey, SerdeBincode<Version>>,
+@@ -92,7 +91,7 @@
+     /// Withdrawal bundles and their status.
+     /// Some withdrawal bundles may be unknown.
+     /// in which case they are `None`.
+-    withdrawal_bundles: DatabaseUnique<
++    pub withdrawal_bundles: DatabaseUnique<
+         SerdeBincode<M6id>,
+         SerdeBincode<(WithdrawalBundleInfo, RollBack<WithdrawalBundleStatus>)>,
+     >,
+@@ -824,13 +823,3 @@
+         Ok(block_height - pending_height >= WITHDRAWAL_BUNDLE_FAILURE_GAP)
+     }
+ }
+-
+-impl Watchable<()> for State {
+-    type WatchStream = tokio_stream::wrappers::WatchStream<()>;
+-
+-    /// Get a signal that notifies whenever the tip changes
+-    fn watch(&self) -> Self::WatchStream {
+-        tokio_stream::wrappers::WatchStream::new(self.tip.watch().clone())
+-    }
+-}
+-

@@ -1,0 +1,14 @@
+[package]
+name = "sidesnark"
+version = "0.1.0"
+edition = "2021"
+description = "SideSnark: back sidechain withdrawal bundles by rule. The part every sidechain shares."
+license = "MIT"
+publish = false
+
+# No outside crates: only Rust's standard library, so the build needs nothing but a Rust toolchain.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+debug = false

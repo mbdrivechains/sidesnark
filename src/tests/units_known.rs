@@ -1,0 +1,874 @@
+//! Known mode (known.rs): reading the enforcer's template, the one rule, going down with the record first, ack mode while down, coming
+//! back at a restart once clean, the start check, and handing over. The stand-in enforcer models KNOWN, M3 and M4 as the enforcer
+//! builds them (EnfS::coinbase).
+
+use super::*;
+use crate::format::Kind;
+use crate::known::{at_start, down_at, fault, output_scripts, read_rec, seen, write_rec, Rec, Seen, KNOWN, NONE};
+use crate::util::disp;
+
+const ALL: &str = "WITHDRAWAL_BUNDLE_POLICY_ALL";
+const A: &[u8] = b"bundle a";
+const B: &[u8] = b"bundle b";
+
+fn id(t: &[u8]) -> String {
+    hex(&sha2(t))
+}
+/// a stranger's bundle. Its ID sorts before A's (70a8eb78...), so its M3 comes first: the stand-in proposes the lowest one
+fn x() -> String {
+    "5a".repeat(32)
+}
+
+struct K {
+    w: World,
+    c: Checker,
+}
+impl K {
+    /// a checker in known mode, down as every start begins, with the enforcer at KNOWN and slots 2 and 130 active
+    fn new() -> K {
+        let mut w = World::new();
+        w.cfg.known = true;
+        w.cfg.template_addr = Some("127.0.0.1:1".into());
+        let mut k = K { c: w.checker(), w };
+        k.c.known.as_mut().unwrap().templates = Box::new(Enf(k.w.e.clone()));
+        let mut e = k.w.e.borrow_mut();
+        e.policy = KNOWN.into();
+        e.held = vec![(2, "aa".into()), (130, "bb".into())];
+        drop(e);
+        k.c.known.as_mut().unwrap().rec.down = Some("starting".into());
+        write_rec(&k.c.dir, &k.c.known.as_ref().unwrap().rec).unwrap(); // as at_start leaves it
+        k
+    }
+    /// up: as after a clean restore
+    fn up() -> K {
+        let mut k = K::new();
+        let dir = k.c.dir.clone();
+        let kn = k.c.known.as_mut().unwrap();
+        kn.up = true;
+        kn.rec.down = None;
+        write_rec(&dir, &kn.rec).unwrap();
+        k
+    }
+    /// again, as a restarted checker on the same folder and enforcer
+    fn restart(&mut self) {
+        let mut c = self.w.checker();
+        c.known.as_mut().unwrap().templates = Box::new(Enf(self.w.e.clone()));
+        self.c = c;
+    }
+    fn e(&self) -> std::cell::RefMut<'_, EnfS> {
+        self.w.e.borrow_mut()
+    }
+    /// (the enforcer's bundle policy, its explicit acks)
+    fn pa(&self) -> (String, Vec<String>) {
+        let e = self.w.e.borrow();
+        (e.policy.clone(), e.acks.clone())
+    }
+    fn vote(&mut self, tx: Option<&[u8]>) -> Result<bool, CallFailed> {
+        let want = tx.map(sha2);
+        self.c.known_vote(want, tx)
+    }
+    fn rec(&self) -> Rec {
+        read_rec(&self.c.dir).unwrap().unwrap_or_default()
+    }
+    fn up_now(&self) -> bool {
+        self.c.known.as_ref().unwrap().up
+    }
+    fn calls(&self, m: &str) -> usize {
+        self.w.e.borrow().calls.iter().filter(|(n, _)| n == m).count()
+    }
+    fn sets(&self, p: &str) -> usize {
+        self.w.e.borrow().calls.iter().filter(|(n, r)| n == "SetWithdrawalBundlePolicy" && r.get("policy").and_then(|x| x.as_str()) == Some(p)).count()
+    }
+    /// as if it had handed t over: stored by the enforcer, in its record
+    fn handed(&mut self, t: &[u8]) {
+        self.e().proposed.push(parse(&format!(r#"{{"sidechainId": 130, "transaction": "{}"}}"#, crate::checker::base64(t))));
+        self.c.known.as_mut().unwrap().rec.handed.push(id(t));
+    }
+    /// every NONE it sets comes after its record says down
+    fn record_first(&mut self) {
+        let dir = self.c.dir.clone();
+        self.e().hook = Some(Box::new(move |m, req, b, _| {
+            if m == "SetWithdrawalBundlePolicy" && req.get("policy").and_then(|p| p.as_str()) == Some(NONE) {
+                assert!(read_rec(&dir).unwrap().unwrap().down.is_some(), "NONE before the record says down");
+            }
+            if m == "ProposeWithdrawalBundle" {
+                let t = unbase64(req.get("transaction").unwrap().as_str().unwrap());
+                assert!(read_rec(&dir).unwrap().unwrap().handed.contains(&id(&t)), "a hand-over before the record has it");
+            }
+            b
+        }));
+    }
+    /// a bundle eCash settled, in its newest block
+    fn settled(&mut self, h: &str, how: &str) {
+        let k = format!("settled {}", h);
+        self.c.eca.chain.push(k.clone());
+        self.c.eca.info.insert(k, Info { time: 0, commit: None, events: vec![(h.to_string(), how.into())] });
+    }
+}
+
+// ---------------------------------------------------------------- reading the coinbase
+fn m3(slot: u8, h: &str) -> Vec<u8> {
+    cat(&[b"\x6a\x25\xd4\x5a\xa9\x43", &[slot], &unhex(h)])
+}
+fn m4(kind: u8, votes: &[u8]) -> Vec<u8> {
+    let d = cat(&[b"\xd7\x7d\x17\x76", &[kind], votes]);
+    cat(&[&[0x6a, d.len() as u8], &d])
+}
+
+#[test]
+fn reads_outputs_with_or_without_witness() {
+    let mut e = EnfS::new();
+    e.held = vec![(130, "bb".into())];
+    e.policy = ALL.into();
+    e.props = vec![x()];
+    for sw in [true, false] {
+        e.segwit = sw;
+        let o = output_scripts(&e.coinbase()).unwrap();
+        assert_eq!(o.len(), 2, "witness {}: the payout and the M4", sw);
+        assert_eq!(o[1], m4(1, &[0]));
+    }
+    let tx = e.coinbase();
+    assert!(output_scripts(&tx[..tx.len() - 1]).is_err(), "cut short");
+    assert!(output_scripts(&cat(&[&tx, b"\x00"])).is_err(), "a byte after the end");
+    assert!(output_scripts(&cat(&[b"\x01\x00\x00\x00\x00\x02", &tx[6..]])).is_err(), "a zero input count that isn't a witness marker");
+    assert!(output_scripts(b"\x01\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff").is_err(), "a count past the end");
+}
+
+#[test]
+fn finds_its_slots_vote_and_proposal() {
+    let (p, q) = ("01".repeat(32), "02".repeat(32));
+    let pend = vec![p.clone(), q.clone()];
+    let act = [2i64, 130, 131];
+    let pay = b"\x76\xa9".to_vec();
+    // its byte is the second: slot 2 comes first in GetSidechains' order
+    let s1 = seen(&[pay.clone(), m4(1, &[0, 1, 0xff])], 130, &act, &pend).unwrap();
+    assert_eq!(s1, Seen { backs: Some(q.clone()), alarm: false, proposes: vec![] });
+    let s2 = seen(&[m4(2, &[0xff, 0xff, 0, 0, 1, 0])], 130, &act, &pend).unwrap();
+    assert_eq!(s2.backs, Some(p.clone()), "two bytes each, little-endian");
+    assert_eq!(seen(&[m4(1, &[0, 0xff, 1])], 130, &act, &pend).unwrap(), Seen::default(), "abstains");
+    assert!(seen(&[m4(1, &[0xff, 0xfe, 0xff])], 130, &act, &pend).unwrap().alarm);
+    assert!(seen(&[m4(2, &[0xff, 0xff, 0xfe, 0xff, 0xff, 0xff])], 130, &act, &pend).unwrap().alarm);
+    // M3s: its slot's only, and a script of any other shape is no message
+    let s3 = seen(&[m3(130, &p), m3(2, &q), cat(&[&m3(130, &q), b"\x00"]), cat(&[b"\x6a\x4c\x25", &m3(130, &q)[2..]])], 130, &act, &pend).unwrap();
+    assert_eq!(s3.proposes, vec![p.clone(), q.clone()], "the last is the same message pushed with OP_PUSHDATA1");
+    // not active: no vote of its own to read
+    assert_eq!(seen(&[m4(1, &[0, 0, 0])], 130, &[1, 2, 3], &pend).unwrap(), Seen::default());
+    // what doesn't read
+    assert!(seen(&[m4(1, &[0, 0])], 130, &act, &pend).is_err(), "too few votes");
+    assert!(seen(&[m4(2, &[0, 0, 0, 0, 0])], 130, &act, &pend).is_err(), "an odd number of bytes");
+    assert!(seen(&[m4(0, &[])], 130, &act, &pend).is_err(), "repeat-previous: the enforcer never makes it");
+    assert!(seen(&[m4(3, &[])], 130, &act, &pend).is_err(), "leading-by-50");
+    for k in [0, 3] {
+        assert!(seen(&[m4(k, &[0xff, 0, 0xff])], 130, &act, &pend).is_err(), "kind {}, even with a byte for each slot", k);
+    }
+    assert!(seen(&[m4(1, &[0xff, 2, 0xff])], 130, &act, &pend).is_err(), "an upvote past the end of the pending list");
+    assert!(seen(&[m4(1, &[0xff, 0xff, 0xff]), m4(1, &[0xff, 0xff, 0xff])], 130, &act, &pend).is_err(), "two M4s");
+}
+
+#[test]
+fn the_one_rule() {
+    let (w, o) = ("01".repeat(32), "02".repeat(32));
+    let sn = |b: Option<&str>, p: &[&str], alarm: bool| Seen { backs: b.map(|x| x.to_string()), alarm, proposes: p.iter().map(|x| x.to_string()).collect() };
+    assert_eq!(fault(&sn(Some(&w), &[], false), Some(&w)), None);
+    assert_eq!(fault(&sn(None, &[&w], false), Some(&w)), None, "proposing the bundle it judges valid");
+    assert_eq!(fault(&sn(None, &[], false), Some(&w)), None, "a missing vote breaks nothing");
+    assert_eq!(fault(&sn(None, &[], false), None), None);
+    assert_eq!(fault(&sn(Some(&o), &[], false), Some(&w)).unwrap().1, Some(o.clone()));
+    assert_eq!(fault(&sn(Some(&w), &[], false), None).unwrap().1, Some(w.clone()), "backing what it no longer judges valid");
+    assert_eq!(fault(&sn(None, &[&o], false), Some(&w)).unwrap().1, Some(o.clone()));
+    assert_eq!(fault(&sn(None, &[&w], false), None).unwrap().1, Some(w.clone()));
+    assert!(fault(&sn(None, &[], true), Some(&w)).is_some(), "an alarm");
+}
+
+#[test]
+fn its_record() {
+    let d = tmpdir();
+    assert_eq!(read_rec(&d), Ok(None));
+    let r = Rec { down: Some("why".into()), bad: vec![x()], handed: vec!["01".repeat(32), "02".repeat(32)] };
+    write_rec(&d, &r).unwrap();
+    assert_eq!(read_rec(&d), Ok(Some(r)));
+    let up = Rec { down: None, ..Rec::default() };
+    write_rec(&d, &up).unwrap();
+    assert_eq!(read_rec(&d), Ok(Some(up)));
+    for bad in [r#"{"down": null, "bad": []}"#, r#"{"down": 1, "bad": [], "handed": []}"#, r#"{"down": null, "bad": ["XX"], "handed": []}"#, r#"{"down": null, "bad": [], "handed": [], "more": 1}"#, "nonsense"] {
+        std::fs::write(format!("{}/known", d), bad).unwrap();
+        assert!(read_rec(&d).is_err(), "{}", bad);
+    }
+}
+
+#[test]
+fn its_settings() {
+    let d = tmpdir();
+    let mut c = world_cfg_for(FMT, &d, 2, 2, 3);
+    assert!(!Cfg::from_json(&c).unwrap().known, "ack mode unless it says so");
+    set(&mut c, "bundle_mode", s("known"));
+    assert!(Cfg::from_json(&c).unwrap_err().0.contains("needs \"template_addr\""));
+    set(&mut c, "template_addr", s("127.0.0.1:8122"));
+    set(&mut c, "propose", Value::Bool(false));
+    let k = Cfg::from_json(&c).unwrap();
+    assert!(k.known && k.propose && k.template_addr.as_deref() == Some("127.0.0.1:8122"), "known mode always hands over");
+    assert!(crate::config::is_known(&c));
+    set(&mut c, "bundle_mode", s("ack"));
+    assert!(!Cfg::from_json(&c).unwrap().known);
+    set(&mut c, "bundle_mode", s("Known"));
+    assert!(Cfg::from_json(&c).is_err());
+    set(&mut c, "bundle_mode", Value::Bool(true));
+    assert!(Cfg::from_json(&c).is_err());
+}
+
+// ---------------------------------------------------------------- up
+#[test]
+fn backs_what_it_judges_valid() {
+    let mut k = K::up();
+    k.record_first();
+    assert!(!k.vote(Some(A)).unwrap(), "not listed yet");
+    assert_eq!((k.e().proposed.len(), k.rec().handed.clone()), (1, vec![id(A)]), "handed over, the record first");
+    assert!(!k.vote(Some(A)).unwrap(), "proposed (M3), not listed yet: still up");
+    assert!(k.up_now());
+    k.e().props = vec![id(A)];
+    assert!(k.vote(Some(A)).unwrap(), "listed and backed");
+    assert!(k.up_now());
+    assert_eq!((k.sets(NONE), k.pa()), (0, (KNOWN.to_string(), vec![])));
+    assert_eq!(alarms(&k.c, ""), 0);
+    // two-byte votes, no witness, and other slots after its own
+    k.e().two_bytes = true;
+    k.e().segwit = false;
+    k.e().held.push((131, "cc".into()));
+    assert!(k.vote(Some(A)).unwrap());
+}
+
+#[test]
+fn a_strangers_bundle_ahead_of_its_own_sends_it_down() {
+    let mut k = K::up();
+    k.handed(A);
+    k.e().stored = vec![x()];
+    k.e().props = vec![x(), id(A)];
+    k.record_first();
+    assert!(k.vote(Some(A)).unwrap(), "down, then ack mode backs its own by ID");
+    assert!(!k.up_now());
+    let r = k.rec();
+    assert!(r.down.as_ref().unwrap().contains("would back bundle"), "{:?}", r.down);
+    assert_eq!(r.bad, vec![x()]);
+    assert_eq!(k.pa(), (NONE.to_string(), vec![id(A)]));
+    assert_eq!(alarms(&k.c, "for every sidechain"), 1);
+}
+
+#[test]
+fn a_strangers_bundle_not_yet_listed_sends_it_down() {
+    let mut k = K::up();
+    k.e().stored = vec![x()];
+    k.record_first();
+    assert!(!k.vote(Some(A)).unwrap());
+    assert!(!k.up_now());
+    assert!(k.rec().down.unwrap().contains("would propose bundle"));
+    assert_eq!(k.rec().bad, vec![x()]);
+    assert_eq!(k.e().proposed.len(), 1, "ack mode still hands its own over, the record first");
+    assert_eq!(k.rec().handed, vec![id(A)]);
+}
+
+/// a theft found after the hand-over: the bundle it handed over is no longer the one it judges valid
+#[test]
+fn a_bundle_it_no_longer_judges_valid_sends_it_down() {
+    for want in [None, Some(B)] {
+        let mut k = K::up();
+        k.handed(A);
+        k.e().props = vec![id(A)];
+        k.record_first();
+        k.vote(want).unwrap();
+        assert!(!k.up_now(), "{:?}", want);
+        assert_eq!(k.rec().bad, vec![id(A)]);
+        assert_eq!(k.e().policy, NONE);
+        assert!(k.e().acks.is_empty(), "ack mode backs nothing it doesn't judge valid");
+    }
+}
+
+#[test]
+fn doubt_sends_it_down() {
+    let mut k = K::up();
+    k.c.in_doubt = Some("the sidechain switched to another branch".into());
+    k.record_first();
+    k.vote(None).unwrap();
+    assert!(!k.up_now());
+    assert!(k.rec().down.unwrap().contains("in doubt: the sidechain switched"));
+    assert_eq!(k.e().policy, NONE);
+    assert_eq!(k.calls("getblocktemplate"), 0, "no need to look");
+}
+
+#[test]
+fn a_policy_it_didnt_set() {
+    for (p, sets) in [(ALL, 1), ("WITHDRAWAL_BUNDLE_POLICY_ALARM", 1), (NONE, 0)] {
+        let mut k = K::up();
+        k.e().policy = p.into();
+        k.record_first();
+        k.vote(Some(A)).unwrap();
+        assert!(!k.up_now(), "{}", p);
+        assert_eq!((k.sets(NONE), k.e().policy.clone()), (sets, NONE.to_string()), "{}: a NONE someone else set is left as it is", p);
+        assert!(k.rec().down.is_some());
+    }
+}
+
+#[test]
+fn a_strangers_ack_is_removed_and_checked_again() {
+    let mut k = K::up();
+    k.e().acks = vec![x()];
+    k.e().props = vec![x()];
+    k.vote(Some(A)).unwrap();
+    assert!(k.e().acks.is_empty());
+    assert_eq!(alarms(&k.c, "someone added a vote"), 1);
+    assert!(k.up_now() && k.c.known_recheck(), "a cached template may still show the ack: looked at again at the next poll");
+    k.vote(Some(A)).unwrap();
+    assert!(k.up_now() && !k.c.known_recheck());
+}
+
+#[test]
+fn ecash_moving_while_it_reads_means_again() {
+    for how in ["tip", "template"] {
+        let mut k = K::up();
+        k.e().stored = vec![x()]; // would send it down, if it looked
+        let how2 = how.to_string();
+        k.e().hook = Some(Box::new(move |m, _, b, e| {
+            let mut b = b?;
+            if m == "getblocktemplate" {
+                if how2 == "tip" {
+                    e.tip = "cd".repeat(32);
+                } else {
+                    set(&mut b, "previousblockhash", s(&"ef".repeat(32)));
+                }
+            }
+            Ok(b)
+        }));
+        assert!(!k.vote(Some(A)).unwrap());
+        assert!(k.up_now() && k.c.known_recheck(), "{}", how);
+        assert!(k.e().proposed.is_empty(), "{}: nothing handed over unchecked", how);
+    }
+}
+
+#[test]
+fn a_template_that_doesnt_read_sends_it_down() {
+    for bad in ["zz", "0100", ""] {
+        let mut k = K::up();
+        let b2 = bad.to_string();
+        k.e().hook = Some(Box::new(move |m, _, b, _| {
+            let mut b = b?;
+            if m == "getblocktemplate" {
+                if b2.is_empty() {
+                    del(&mut b, "coinbasetxn");
+                } else {
+                    set(&mut b, "coinbasetxn", obj(vec![("data", s(&b2))]));
+                }
+            }
+            Ok(b)
+        }));
+        k.vote(Some(A)).unwrap();
+        assert!(!k.up_now(), "{:?}", bad);
+        assert!(k.rec().down.unwrap().contains("template doesn't read"));
+    }
+}
+
+#[test]
+fn a_template_server_that_doesnt_answer_is_a_failed_call() {
+    let mut k = K::up();
+    k.e().hook = Some(Box::new(|m, _, b, _| if m == "getblocktemplate" { Err(CallFailed("refused".into())) } else { b }));
+    assert!(k.vote(Some(A)).is_err(), "no heartbeat until it can check: the watchdog goes down if it lasts");
+    assert!(k.up_now());
+    assert_eq!(k.sets(NONE), 0);
+}
+
+#[test]
+fn down_a_template_server_that_doesnt_answer_costs_only_the_restore() {
+    let mut k = K::new();
+    k.e().policy = NONE.into();
+    k.handed(A);
+    k.e().props = vec![id(A)];
+    k.e().hook = Some(Box::new(|m, _, b, _| if m == "getblocktemplate" { Err(CallFailed("refused".into())) } else { b }));
+    assert!(k.vote(Some(A)).unwrap(), "ack mode backs its bundle, and the cycle goes on");
+    assert!(!k.up_now());
+    assert_eq!(k.pa(), (NONE.to_string(), vec![id(A)]));
+    assert_eq!(alarms(&k.c, "can't look at the enforcer's template"), 1);
+}
+
+#[test]
+fn the_watchdogs_none_is_named() {
+    let mut k = K::up();
+    assert_eq!(down_at(&k.c.dir, "no sign of the checker: the watchdog set NONE"), None);
+    k.e().policy = NONE.into();
+    k.vote(Some(A)).unwrap();
+    assert!(!k.up_now());
+    assert!(k.rec().down.unwrap().contains("while this checker was up (no sign of the checker"));
+    assert_eq!(k.sets(NONE), 0);
+}
+
+#[test]
+fn hands_over_now_and_then_the_record_first() {
+    let mut k = K::up();
+    k.record_first();
+    let mut n = vec![];
+    for i in 0..7 {
+        k.vote(Some(A)).unwrap();
+        n.push(k.e().proposed.len());
+        let m = format!("x{}", i);
+        k.c.eca.chain.push(m.clone());
+        k.c.eca.info.insert(m, Info { time: 0, commit: None, events: vec![] });
+    }
+    assert_eq!(n, vec![1, 1, 1, 2, 2, 2, 3]);
+    assert_eq!(k.rec().handed, vec![id(A)], "once in the record");
+    // never once eCash has had it
+    for ev in ["submitted", "failed", "succeeded"] {
+        let mut k = K::up();
+        k.settled(&id(A), ev);
+        k.vote(Some(A)).unwrap();
+        assert!(k.e().proposed.is_empty(), "{}", ev);
+    }
+}
+
+#[test]
+fn a_hand_over_that_fails_ends_nothing() {
+    for stored in [true, false] {
+        let mut k = K::up();
+        k.e().hook = Some(Box::new(move |m, _, b, e| {
+            if m == "ProposeWithdrawalBundle" {
+                if !stored {
+                    e.proposed.clear();
+                }
+                return Err(CallFailed("deadline exceeded".into()));
+            }
+            b
+        }));
+        assert!(!k.vote(Some(A)).unwrap(), "stored {}: no error, the cycle goes on", stored);
+        assert_eq!(alarms(&k.c, "failed: deadline exceeded. It tries again in 3 blocks"), 1);
+        assert_eq!(k.rec().handed, vec![id(A)], "in the record all the same");
+        k.e().hook = None;
+        k.vote(Some(A)).unwrap();
+        assert!(k.up_now(), "stored {}: its own bundle, proposed or not, isn't a stranger's", stored);
+        assert_eq!(k.e().proposed.len(), stored as usize, "and not again before 3 blocks");
+    }
+}
+
+#[test]
+fn no_record_no_hand_over() {
+    for up in [true, false] {
+        let mut k = if up { K::up() } else { K::new() };
+        k.e().policy = if up { KNOWN.into() } else { NONE.into() };
+        std::fs::create_dir_all(format!("{}/known.tmp{}", k.c.dir, std::process::id())).unwrap();
+        k.vote(Some(A)).unwrap();
+        assert!(k.e().proposed.is_empty(), "up {}", up);
+        assert!(alarms(&k.c, "record can't be written") >= 1);
+    }
+}
+
+#[test]
+fn settled_bundles_leave_its_lists() {
+    let mut k = K::up();
+    k.handed(A);
+    k.c.known.as_mut().unwrap().rec.bad = vec![x()];
+    k.settled(&id(A), "succeeded");
+    k.settled(&x(), "failed");
+    k.e().settled = vec![id(A), x()];
+    write_rec(&k.c.dir, &k.c.known.as_ref().unwrap().rec).unwrap();
+    k.vote(None).unwrap();
+    assert_eq!((k.rec().handed.len(), k.rec().bad.len()), (0, 0), "on disk");
+    let r = &k.c.known.as_ref().unwrap().rec;
+    assert_eq!((r.handed.len(), r.bad.len()), (0, 0), "and in memory");
+}
+
+#[test]
+fn says_where_it_stands() {
+    let mut k = K::up();
+    k.handed(A);
+    k.e().props = vec![id(A)];
+    k.vote(Some(A)).unwrap();
+    let st = k.c.known_status();
+    assert_eq!(st.get("state").unwrap().as_str(), Some("up"));
+    assert_eq!(st.get("backs").unwrap().as_str(), Some(&disp(&sha2(A))[..16]));
+    k.e().stored = vec![x()];
+    k.vote(Some(B)).unwrap();
+    let st = k.c.known_status();
+    assert_eq!(st.get("state").unwrap().as_str(), Some("down"));
+    assert!(st.get("why").unwrap().as_str().unwrap().contains("would"));
+    assert_eq!(st.get("bad").unwrap().as_arr().unwrap().len(), 1);
+    let mut w = World::new();
+    w.cfg.known = false;
+    assert_eq!(w.checker().known_status(), Value::Null);
+}
+
+// ---------------------------------------------------------------- down, and coming back
+#[test]
+fn comes_back_once_clean() {
+    let mut k = K::new();
+    k.e().policy = NONE.into(); // as its start left it
+    k.handed(A);
+    k.e().props = vec![id(A)];
+    k.record_first();
+    assert!(k.vote(Some(A)).unwrap());
+    assert!(k.up_now());
+    assert_eq!(k.pa(), (KNOWN.to_string(), vec![]), "KNOWN, and no ack of its own left to hide what KNOWN backs");
+    assert_eq!(k.rec().down, None);
+    assert_eq!(alarms(&k.c, ""), 0);
+}
+
+#[test]
+fn stays_down_while_a_bad_bundle_is_pending_or_proposed() {
+    for pending in [true, false] {
+        let mut k = K::new();
+        k.e().policy = NONE.into();
+        k.c.known.as_mut().unwrap().rec.bad = vec![x()];
+        k.e().stored = vec![x()];
+        k.e().props = if pending { vec![x()] } else { vec![] };
+        k.vote(Some(A)).unwrap();
+        assert!(!k.up_now(), "pending {}", pending);
+        assert_eq!(k.sets(KNOWN), 0);
+        // it fails on eCash: KNOWN comes back
+        k.settled(&x(), "failed");
+        k.e().settled = vec![x()];
+        k.e().props = vec![];
+        k.vote(Some(A)).unwrap();
+        assert!(k.up_now(), "pending {}", pending);
+    }
+}
+
+#[test]
+fn a_restore_that_finds_a_stranger_goes_down_again() {
+    let mut k = K::new();
+    k.e().policy = NONE.into();
+    k.e().stored = vec![x()];
+    k.e().props = vec![x()];
+    k.record_first();
+    k.vote(Some(A)).unwrap();
+    assert!(!k.up_now());
+    assert_eq!((k.sets(KNOWN), k.e().policy.clone()), (1, NONE.to_string()), "KNOWN for one look, then NONE");
+    assert_eq!(k.rec().bad, vec![x()]);
+    k.vote(Some(A)).unwrap();
+    assert_eq!(k.sets(KNOWN), 1, "not again while the stranger's bundle is pending");
+}
+
+#[test]
+fn once_down_it_stays_down_until_a_restart() {
+    let mut k = K::up();
+    k.e().stored = vec![x()];
+    k.vote(Some(A)).unwrap();
+    assert!(!k.up_now());
+    k.e().stored.clear();
+    for _ in 0..3 {
+        k.vote(Some(A)).unwrap();
+    }
+    assert!(!k.up_now());
+    assert_eq!(k.sets(KNOWN), 0);
+    // someone puts KNOWN back by hand: ack mode puts NONE back, loudly
+    k.e().policy = KNOWN.into();
+    k.vote(Some(A)).unwrap();
+    assert_eq!(k.e().policy, NONE);
+    assert_eq!(alarms(&k.c, "someone changed the enforcer's voting policy"), 1);
+    k.restart();
+    assert!(!k.up_now(), "a start begins down");
+    k.vote(Some(A)).unwrap();
+    assert!(k.up_now(), "and comes back once clean");
+}
+
+#[test]
+fn a_restore_it_cant_check_goes_back_to_none() {
+    let mut k = K::new();
+    k.e().policy = NONE.into();
+    k.e().hook = Some(Box::new(|m, _, b, e| {
+        if m == "GetWithdrawalBundleProposals" && e.policy == KNOWN {
+            e.tip = "cd".repeat(32); // eCash moves while it looks after setting KNOWN
+        }
+        b
+    }));
+    k.vote(Some(A)).unwrap();
+    assert!(!k.up_now());
+    assert_eq!((k.sets(KNOWN), k.e().policy.clone()), (1, NONE.to_string()), "not left at KNOWN unchecked");
+    assert!(k.c.known_recheck());
+    assert!(k.rec().down.is_some());
+    assert_eq!(alarms(&k.c, "someone changed the enforcer's voting policy"), 0, "its own KNOWN, set back by itself, is nobody else's change");
+    k.e().hook = None;
+    k.vote(Some(A)).unwrap();
+    assert!(k.up_now(), "and again at the next poll");
+}
+
+#[test]
+fn no_restore_in_doubt() {
+    let mut k = K::new();
+    k.e().policy = NONE.into();
+    k.c.in_doubt = Some("paused".into());
+    k.vote(Some(A)).unwrap();
+    assert!(!k.up_now());
+    assert_eq!(k.sets(KNOWN), 0);
+}
+
+// ---------------------------------------------------------------- the start and the ends
+#[test]
+fn at_start_it_finds_strangers() {
+    // its own handed bundle is not a stranger's; another is, backed or proposed
+    let w = World::new();
+    let e = Enf(w.e.clone());
+    w.e.borrow_mut().held = vec![(130, "bb".into())];
+    w.e.borrow_mut().policy = KNOWN.into();
+    write_rec(&w.dir, &Rec { down: None, bad: vec![], handed: vec![id(A)] }).unwrap();
+    w.e.borrow_mut().proposed.push(parse(&format!(r#"{{"sidechainId": 130, "transaction": "{}"}}"#, crate::checker::base64(A))));
+    w.e.borrow_mut().props = vec![id(A)];
+    let said = at_start(&e, &e, &w.dir, 130).unwrap();
+    assert!(said.is_empty(), "{:?}", said);
+    let r = read_rec(&w.dir).unwrap().unwrap();
+    assert!(r.down.unwrap().starts_with("starting") && r.bad.is_empty());
+    w.e.borrow_mut().stored = vec![x(), "6b".repeat(32)];
+    w.e.borrow_mut().props = vec![x(), id(A)];
+    let said = at_start(&e, &e, &w.dir, 130).unwrap();
+    assert_eq!(said.len(), 2, "{:?}", said);
+    assert!(said[0].contains("didn't hand over, and its next block would back it"), "{}", said[0]);
+    assert!(said[1].contains("would propose it"), "{}", said[1]);
+    assert_eq!(read_rec(&w.dir).unwrap().unwrap().bad, vec![x(), "6b".repeat(32)]);
+    // under NONE what it stores doesn't show: no look
+    let n = w.e.borrow().calls.iter().filter(|(m, _)| m == "getblocktemplate").count();
+    w.e.borrow_mut().policy = NONE.into();
+    at_start(&e, &e, &w.dir, 130).unwrap();
+    assert_eq!(w.e.borrow().calls.iter().filter(|(m, _)| m == "getblocktemplate").count(), n);
+    // a record that doesn't read: said, and a new one
+    std::fs::write(format!("{}/known", w.dir), "nonsense").unwrap();
+    let said = at_start(&e, &e, &w.dir, 130).unwrap();
+    assert!(said[0].contains("can't be read"));
+    assert!(read_rec(&w.dir).unwrap().unwrap().down.is_some());
+    // a template it can't read doesn't hold the start up (KNOWN would stay meanwhile): it starts down, and says so
+    w.e.borrow_mut().policy = KNOWN.into();
+    write_rec(&w.dir, &Rec::default()).unwrap();
+    w.e.borrow_mut().hook = Some(Box::new(|m, _, b, _| if m == "getblocktemplate" { Err(CallFailed("refused".into())) } else { b }));
+    let said = at_start(&e, &e, &w.dir, 130).unwrap();
+    assert!(said.len() == 1 && said[0].contains("can't check the enforcer's template at start (refused): starting at NONE"), "{:?}", said);
+    assert!(read_rec(&w.dir).unwrap().unwrap().down.unwrap().starts_with("starting"));
+    // the enforcer itself not answering: NONE can't be set either, so the caller waits
+    w.e.borrow_mut().hook = Some(Box::new(|m, _, b, _| if m == "GetBlockProducerState" { Err(CallFailed("refused".into())) } else { b }));
+    assert!(at_start(&e, &e, &w.dir, 130).is_err());
+}
+
+#[test]
+fn a_restarted_checker_reads_what_the_start_found() {
+    let mut k = K::new();
+    k.e().stored = vec![x()];
+    k.e().props = vec![x()];
+    at_start(&Enf(k.w.e.clone()), &Enf(k.w.e.clone()), &k.c.dir, 130).unwrap();
+    k.e().policy = NONE.into(); // the start's clearing
+    k.restart();
+    k.vote(Some(A)).unwrap();
+    assert!(!k.up_now());
+    assert_eq!(k.sets(KNOWN), 0, "refused: no KNOWN while the stranger's bundle is pending");
+}
+
+#[test]
+fn an_end_says_down_first() {
+    let d = tmpdir();
+    assert_eq!(down_at(&d, "stopped"), None);
+    assert_eq!(read_rec(&d).unwrap().unwrap().down.as_deref(), Some("stopped"));
+    assert_eq!(down_at(&d, "the watchdog"), None);
+    assert_eq!(read_rec(&d).unwrap().unwrap().down.as_deref(), Some("stopped"), "an earlier down is kept");
+    write_rec(&d, &Rec { down: None, bad: vec![x()], handed: vec![id(A)] }).unwrap();
+    down_at(&d, "the watchdog");
+    assert_eq!(read_rec(&d).unwrap().unwrap(), Rec { down: Some("the watchdog".into()), bad: vec![x()], handed: vec![id(A)] }, "its lists kept");
+    std::fs::write(format!("{}/known", d), "nonsense").unwrap();
+    assert!(down_at(&d, "x").unwrap().contains("can't be read"));
+    assert!(crate::known::note(&d).contains("stays at NONE"));
+}
+
+// ---------------------------------------------------------------- deciding says when it is in doubt
+#[test]
+fn deciding_says_when_it_is_in_doubt() {
+    let w = World::new();
+    let mut c = w.checker();
+    let tip = w.block(w.g);
+    look(&mut c, &w);
+    assert_eq!(c.in_doubt, None);
+    c.halt = Some("halted".into());
+    c.decide();
+    assert_eq!(c.in_doubt.as_deref(), Some("halted"));
+    c.halt = None;
+    c.decide();
+    assert_eq!(c.in_doubt, None, "each decision starts clear");
+    let _ = tip;
+    // the sidechain switches to another branch
+    let w = World::new();
+    let mut c = w.checker();
+    let t = run(&w, &mut c, w.g, 5);
+    let b = w.block(w.parent(t));
+    w.block(b);
+    look(&mut c, &w);
+    assert_eq!(c.in_doubt.as_deref(), Some("the sidechain switched to another branch"));
+    look(&mut c, &w);
+    assert_eq!(c.in_doubt, None, "once");
+    // a hidden branch could catch up with the one its bundle is on (as units_b's lead: three matched, min_lead 2)
+    let w = World::new();
+    let mut c = w.checker();
+    let t = run(&w, &mut c, w.g, 5);
+    let t = w.make(t, "b");
+    let t = run(&w, &mut c, t, 2);
+    assert!(look(&mut c, &w).0.is_some());
+    w.hidden(t);
+    assert!(look(&mut c, &w).0.is_some() && c.in_doubt.is_none(), "one hidden commitment: still two clear");
+    w.hidden(t);
+    assert!(look(&mut c, &w).0.is_none());
+    assert!(c.in_doubt.as_deref().unwrap_or("").starts_with("paused: a hidden branch"), "{:?}", c.in_doubt);
+}
+
+// ---------------------------------------------------------------- where the template comes from, saying why while down, Thunder's kind
+#[test]
+fn a_restore_waits_until_the_template_shows_what_it_set() {
+    // a template server that isn't this enforcer's: here one at ALL, which votes for the first pending bundle whatever this checker set
+    for listed in [false, true] {
+        let mut k = K::new();
+        k.e().policy = NONE.into();
+        k.e().props = if listed { vec![x(), id(A)] } else { vec![x()] };
+        k.e().hook = Some(Box::new(|m, _, b, e| {
+            if m != "getblocktemplate" {
+                return b;
+            }
+            let (p, a) = (e.policy.clone(), e.acks.clone());
+            e.policy = ALL.into();
+            e.acks.clear();
+            let cb = e.coinbase();
+            e.policy = p;
+            e.acks = a;
+            let mut b = b?;
+            set(&mut b, "coinbasetxn", obj(vec![("data", s(&hex(&cb)))]));
+            Ok(b)
+        }));
+        assert_eq!(k.vote(Some(A)).unwrap(), listed, "ack mode meanwhile");
+        assert!(!k.up_now(), "listed {}", listed);
+        assert_eq!(k.sets(KNOWN), 0, "KNOWN not even tried");
+        assert_eq!(alarms(&k.c, "template_addr must be this enforcer's template server"), 1);
+        let st = k.c.known_status();
+        assert!(st.get("until").unwrap().as_str().unwrap().contains(if listed { "where this checker set its ack for" } else { "where this checker set no vote" }), "{:?}", st);
+        k.vote(Some(A)).unwrap();
+        assert_eq!(alarms(&k.c, "template_addr must be"), 1, "said once");
+        k.e().hook = None;
+        assert_eq!(k.vote(Some(A)).unwrap(), false, "its own ack goes before KNOWN, and KNOWN backs nothing it didn't store");
+        assert!(k.up_now(), "back once the template shows what it set");
+        assert_eq!(k.c.known_status().get("until"), Some(&Value::Null));
+    }
+}
+
+#[test]
+fn down_it_says_why_each_cycle() {
+    let lines = |k: &K| -> Vec<String> { k.c.heard.as_ref().unwrap().iter().filter(|(_, t)| t.starts_with("known mode: down (")).map(|(_, t)| t.clone()).collect() };
+    let mut k = K::up();
+    k.e().stored = vec![x()];
+    k.vote(Some(A)).unwrap();
+    assert!(!k.up_now());
+    assert_eq!(lines(&k).len(), 0, "the cycle it goes down, its ALARM says why");
+    for i in 1..=3 {
+        k.vote(Some(A)).unwrap();
+        assert_eq!(lines(&k).len(), i, "one line a cycle");
+    }
+    let l = lines(&k).pop().unwrap();
+    assert!(l.contains("would propose bundle") && l.contains("only at a restart"), "{}", l);
+    let st = k.c.known_status();
+    assert!(st.get("why").unwrap().as_str().unwrap().contains("would propose bundle"));
+    assert!(st.get("until").unwrap().as_str().unwrap().contains("only at a restart"));
+    // restarted: what keeps it down now, each cycle, until it is clean
+    k.restart();
+    k.vote(Some(A)).unwrap();
+    let l = lines(&k).pop().unwrap();
+    assert!(l.contains("bundles it didn't judge valid are pending or proposed"), "{}", l);
+    assert!(k.c.known_status().get("until").unwrap().as_str().unwrap().contains("didn't judge valid"));
+    k.e().stored.clear();
+    k.settled(&x(), "failed");
+    k.vote(Some(A)).unwrap();
+    assert!(k.up_now());
+    assert_eq!(lines(&k).len(), 1, "no line once up");
+    assert_eq!(k.c.known_status().get("until"), Some(&Value::Null));
+}
+
+/// a chain it may not hand bundles over for, set by hand on a FreeBank chain: Thunder's kind (no bundle field; units_thunder.rs has a
+/// real Thunder data file), an unknown kind whose header does name a bundle (the allow-list refuses what it doesn't know), and
+/// FreeBank's kind with no bundle field (both conditions are needed)
+fn refused() -> Vec<(Kind, bool, &'static str)> {
+    vec![(Kind::Thunder, false, "kind is Thunder"), (Kind::Other("unknown"), true, "kind is Other(\"unknown\")"), (Kind::FreeBank, false, "headers don't name its bundle")]
+}
+fn heard(c: &Checker, x: &str) -> usize {
+    c.heard.as_ref().unwrap().iter().filter(|(_, t)| t.contains(x)).count()
+}
+fn new_ecash_block(c: &mut Checker) {
+    let m = format!("x{}", c.eca.chain.len());
+    c.eca.chain.push(m.clone());
+    c.eca.info.insert(m, Info { time: 0, commit: None, events: vec![] });
+}
+
+#[test]
+fn known_mode_hands_over_only_for_freebanks_kind() {
+    assert!(K::up().c.f.kind == Kind::FreeBank && K::up().c.f.header_names_bundle, "every data file so far");
+    for (kind, field, why) in refused() {
+        let mut k = K::up();
+        k.c.f.kind = kind;
+        k.c.f.header_names_bundle = field;
+        for _ in 0..4 {
+            assert!(!k.vote(Some(A)).unwrap());
+            new_ecash_block(&mut k.c);
+        }
+        assert!(k.e().proposed.is_empty() && k.rec().handed.is_empty() && k.calls("ProposeWithdrawalBundle") == 0, "{}", why);
+        assert!(k.up_now(), "{}: the check still runs", why);
+        assert_eq!(heard(&k.c, why), 1, "{}: said once", why);
+        assert_eq!(alarms(&k.c, ""), 0, "{}: a refusal on purpose, no ALARM (not \"its record can't be written\")", why);
+        // down, ack mode doesn't hand it over either; once someone else has it pending, it is backed by explicit ack
+        k.c.known.as_mut().unwrap().may_restore = false;
+        k.e().policy = NONE.into();
+        k.vote(Some(A)).unwrap();
+        assert_eq!(k.calls("ProposeWithdrawalBundle"), 0, "{}", why);
+        k.e().props = vec![id(A)];
+        assert!(k.vote(Some(A)).unwrap(), "{}", why);
+        assert_eq!(k.pa(), (NONE.to_string(), vec![id(A)]), "{}", why);
+    }
+    // FreeBank's kind, with its bundle field: handed over (backs_what_it_judges_valid has the rest)
+    let mut k = K::up();
+    k.vote(Some(A)).unwrap();
+    assert_eq!(k.calls("ProposeWithdrawalBundle"), 1);
+    assert_eq!(heard(&k.c, "hands the enforcer no bundle"), 0);
+}
+
+#[test]
+fn the_stranger_guard_still_runs_on_a_refused_chain() {
+    for (kind, field, why) in refused() {
+        let mut k = K::up();
+        k.c.f.kind = kind;
+        k.c.f.header_names_bundle = field;
+        k.record_first();
+        k.e().stored = vec![x()];
+        k.e().props = vec![x()];
+        k.vote(Some(A)).unwrap();
+        assert!(!k.up_now(), "{}: KNOWN would back a stranger's bundle: down", why);
+        assert_eq!((k.e().policy.clone(), k.rec().bad.clone()), (NONE.to_string(), vec![x()]), "{}", why);
+        assert!(k.rec().down.unwrap().contains("would back bundle"), "{}", why);
+        // and a restart keeps it down while the stranger is pending
+        k.restart();
+        k.c.f.kind = kind;
+        k.c.f.header_names_bundle = field;
+        k.vote(Some(A)).unwrap();
+        assert!(!k.up_now() && k.sets(KNOWN) == 0, "{}", why);
+    }
+}
+
+/// ack mode with propose set, for a chain it may not hand bundles over for: a stop at start (checker.rs, propose_stop), not a quiet
+/// partial run. Known mode runs on (known_mode_hands_over_only_for_freebanks_kind); ack mode without propose too
+#[test]
+fn ack_mode_propose_stops_for_any_kind_but_freebanks() {
+    let w = World::new();
+    assert!(!w.cfg.known && w.cfg.propose);
+    let fmt = Format::new(&crate::json::parse(FMT).unwrap()).unwrap();
+    for (kind, field, why) in refused() {
+        let mut f = fmt.clone();
+        f.kind = kind;
+        f.header_names_bundle = field;
+        let m = crate::checker::propose_stop(&w.cfg, &f).unwrap_or_else(|| panic!("{}: no stop", why));
+        assert!(m.contains(why) && m.contains("\"propose\" must be false") && m.contains("own nodes propose its bundles"), "{}", m);
+        let mut quiet = w.cfg.clone();
+        quiet.propose = false;
+        assert_eq!(crate::checker::propose_stop(&quiet, &f), None, "{}: without propose it runs", why);
+        let mut known = w.cfg.clone();
+        known.known = true;
+        assert_eq!(crate::checker::propose_stop(&known, &f), None, "{}: known mode runs, handing nothing over", why);
+    }
+    assert_eq!(crate::checker::propose_stop(&w.cfg, &fmt), None);
+    // FreeBank's kind, with its bundle field: proposed, again after propose_every
+    let mut c = w.checker();
+    for _ in 0..4 {
+        assert!(!c.vote(Some(sha2(A)), Some(A)).unwrap());
+        new_ecash_block(&mut c);
+    }
+    assert_eq!(w.e.borrow().proposed.len(), 2);
+    assert_eq!(heard(&c, "hands the enforcer no bundle"), 0);
+}

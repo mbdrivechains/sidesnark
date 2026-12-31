@@ -1,0 +1,901 @@
+//! Known mode, for pools whose enforcer stays on bundle policy KNOWN, its default.
+//!
+//! KNOWN backs the first pending bundle the enforcer stores, and proposes (M3) any it stores that eCash hasn't listed. So SideSnark
+//! hands the enforcer only the bundles it judges valid, and checks each cycle, in the enforcer's own block template, that the pool's
+//! next block would back or propose no other bundle for its slot. No call lists what the enforcer stores (enforcer ecash-mainnet-4), and a
+//! stored bundle can't be removed: on any doubt it can only go down, setting the policy to NONE, which is global. It writes its record
+//! first, then runs as ack mode for its slot until a restart puts KNOWN back, once clean. Every start begins down, so a stop or a start
+//! that finds trouble never leaves KNOWN behind.
+//!
+//! The template it reads must come from the server the pool mines from (the enforcer's own, `--serve-rpc-addr`): KNOWN steers only
+//! blocks built from that enforcer's templates. A start puts KNOWN back only once the template shows what this checker set while down
+//! (NONE, and its own ack if any), so a template server that isn't this enforcer's shows whenever the two differ for its slot. Which
+//! server the pool's miners use is out of its sight.
+//!
+//! Hand-overs are for FreeBank's kind of chain only, whose headers name the bundle (an allow-list, format.rs Kind), in known mode and in
+//! ack mode's propose alike: Thunder's own nodes propose its bundles, on Thunder's schedule. Known mode still runs on another kind, as the guard against strangers' bundles.
+
+use crate::checker::{slots_or, Checker};
+use crate::enforcer::{dget, odd, timeout_for, CallFailed, Rpc};
+use crate::json::{self, int, obj, s, Value};
+use crate::format::Kind;
+use crate::util::{disp, hex, unhex, H32};
+use std::io::Write;
+use std::time::Duration;
+
+pub const KNOWN: &str = "WITHDRAWAL_BUNDLE_POLICY_KNOWN";
+pub const NONE: &str = "WITHDRAWAL_BUNDLE_POLICY_NONE";
+const M3_TAG: [u8; 4] = [0xD4, 0x5A, 0xA9, 0x43];
+const M4_TAG: [u8; 4] = [0xD7, 0x7D, 0x17, 0x76];
+/// handed-over bundles it remembers: a stored bundle shows in the template only once it is first in line, so the list outlives
+/// restarts. Settled ones are dropped; past this, the oldest
+const HANDED_MAX: usize = 256;
+const GLOBAL: &str = "NONE turns off automatic votes (KNOWN) for every sidechain, not only this one";
+
+/// The mode's record in the checker's folder, `known`. down: why it went down, None while up. bad: bundle IDs the enforcer backed or
+/// proposed for its slot that SideSnark didn't judge valid. handed: bundle IDs it handed over, each written before its hand-over.
+/// IDs are hex in raw order, as the enforcer's calls show them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Rec {
+    pub down: Option<String>,
+    pub bad: Vec<String>,
+    pub handed: Vec<String>,
+}
+
+pub fn read_rec(dir: &str) -> Result<Option<Rec>, String> {
+    let d = match std::fs::read(format!("{}/known", dir)) {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let v = json::parse_bytes(&d)?;
+    let bad = || "not a known-mode record".to_string();
+    let mut keys = v.keys();
+    keys.sort_unstable();
+    if keys != ["bad", "down", "handed"] {
+        return Err(bad());
+    }
+    let ids = |k: &str| -> Result<Vec<String>, String> {
+        let mut out = vec![];
+        for x in v.get(k).and_then(|a| a.as_arr()).ok_or_else(bad)? {
+            match x.as_str() {
+                Some(h) if crate::enforcer::is_hash(h) => out.push(h.to_string()),
+                _ => return Err(bad()),
+            }
+        }
+        Ok(out)
+    };
+    let down = match v.get("down") {
+        Some(Value::Null) => None,
+        Some(Value::Str(w)) => Some(w.clone()),
+        _ => return Err(bad()),
+    };
+    Ok(Some(Rec { down, bad: ids("bad")?, handed: ids("handed")? }))
+}
+
+/// written whole, as the takeover guard's record: a temporary file of this process's own, synced, then renamed over the old one. The
+/// checker and its watchdog both write it.
+pub fn write_rec(dir: &str, r: &Rec) -> std::io::Result<()> {
+    let f = format!("{}/known", dir);
+    let ids = |v: &[String]| Value::Arr(v.iter().map(|x| s(x)).collect());
+    let j = obj(vec![("down", r.down.as_ref().map(|w| s(w)).unwrap_or(Value::Null)), ("bad", ids(&r.bad)), ("handed", ids(&r.handed))]);
+    let t = format!("{}.tmp{}", f, std::process::id());
+    let mut o = std::fs::File::create(&t)?;
+    o.write_all(json::dump(&j).as_bytes())?;
+    o.flush()?;
+    o.sync_all()?;
+    std::fs::rename(&t, &f)
+}
+
+// ---------------------------------------------------------------- the enforcer's template server
+/// The enforcer's `getblocktemplate` server (`--serve-rpc-addr`; JSON-RPC 2.0, no auth, one request at a time: enforcer ecash-mainnet-4 app/main.rs:835)
+pub struct TemplateServer {
+    pub addr: String,
+}
+/// A template is the whole next block: room for a big one
+const MAX_TEMPLATE: usize = 64 << 20;
+impl Rpc for TemplateServer {
+    fn call(&self, _service: &str, method: &str, req: &Value) -> Result<Value, CallFailed> {
+        let t = Duration::from_secs(timeout_for(method));
+        let fail = |e: std::io::Error| CallFailed(format!("the template server: {:?} {}", e.kind(), e));
+        let addrs = crate::http::resolve(&self.addr).map_err(fail)?;
+        let st = crate::http::connect(&addrs, t).map_err(fail)?;
+        st.set_read_timeout(Some(t)).map_err(fail)?;
+        st.set_write_timeout(Some(t)).map_err(fail)?;
+        let body = obj(vec![("jsonrpc", s("2.0")), ("id", int(1)), ("method", s(method)), ("params", Value::Arr(vec![req.clone()]))]);
+        let hs = [("Content-Type", "application/json".to_string())];
+        let mut r = crate::http::request(st, "POST", &self.addr, "/", &hs, json::dump(&body).as_bytes()).map_err(fail)?;
+        let b = r.read_all(MAX_TEMPLATE).map_err(fail)?;
+        if r.status != 200 {
+            return Err(CallFailed(format!("the template server: {}", String::from_utf8_lossy(&b[..b.len().min(500)]))));
+        }
+        let v = json::parse_bytes(&b).map_err(|e| CallFailed(format!("the template server: ValueError {}", e)))?;
+        match dget(&v, "error")? {
+            None | Some(Value::Null) => {}
+            Some(e) => return Err(CallFailed(format!("the template server: {}", json::dump(e).chars().take(500).collect::<String>()))),
+        }
+        v.get("result").cloned().ok_or_else(|| odd("the template server: KeyError 'result'"))
+    }
+}
+/// The enforcer builds templates only with coinbasetxn (enforcer ecash-mainnet-4 lib/block_producer/mod.rs:296); its coinbase is what this checks
+pub fn template_request() -> Value {
+    obj(vec![("capabilities", Value::Arr(vec![s("coinbasetxn")])), ("rules", Value::Arr(vec![s("segwit")]))])
+}
+
+// ---------------------------------------------------------------- reading the template's coinbase
+/// a transaction's output scripts, with or without witness data
+pub fn output_scripts(tx: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    let mut i = 0usize;
+    let take = |i: &mut usize, n: u64| -> Result<&[u8], String> {
+        let n = usize::try_from(n).map_err(|_| "too long".to_string())?;
+        let end = i.checked_add(n).filter(|e| *e <= tx.len()).ok_or_else(|| "it ends early".to_string())?;
+        let r = &tx[*i..end];
+        *i = end;
+        Ok(r)
+    };
+    let cs = |i: &mut usize| -> Result<u64, String> {
+        let n = take(i, 1)?[0];
+        let k = match n {
+            0..=252 => return Ok(n as u64),
+            253 => 2,
+            254 => 4,
+            255 => 8,
+        };
+        Ok(take(i, k)?.iter().rev().fold(0u64, |v, b| v << 8 | *b as u64))
+    };
+    take(&mut i, 4)?;
+    let mut n = cs(&mut i)?;
+    let witness = n == 0;
+    if witness {
+        if take(&mut i, 1)? != [1] {
+            return Err("a zero input count that isn't a witness marker".into());
+        }
+        n = cs(&mut i)?;
+    }
+    for _ in 0..n {
+        take(&mut i, 36)?;
+        let l = cs(&mut i)?;
+        take(&mut i, l)?;
+        take(&mut i, 4)?;
+    }
+    let m = cs(&mut i)?;
+    let mut out = vec![];
+    for _ in 0..m {
+        take(&mut i, 8)?;
+        let l = cs(&mut i)?;
+        out.push(take(&mut i, l)?.to_vec());
+    }
+    if witness {
+        for _ in 0..n {
+            for _ in 0..cs(&mut i)? {
+                let l = cs(&mut i)?;
+                take(&mut i, l)?;
+            }
+        }
+    }
+    take(&mut i, 4)?;
+    if i != tx.len() {
+        return Err("bytes after the end".into());
+    }
+    Ok(out)
+}
+
+/// the data of a script that is OP_RETURN and one push, as BIP300 messages are (enforcer ecash-mainnet-4 lib/messages.rs:372)
+fn pushed(sc: &[u8]) -> Option<&[u8]> {
+    if sc.first() != Some(&0x6a) {
+        return None;
+    }
+    let b = |k: usize| sc.get(k).copied().map(|x| x as usize);
+    let (len, at): (usize, usize) = match b(1)? {
+        n @ 1..=75 => (n, 2),
+        0x4c => (b(2)?, 3),
+        0x4d => (b(2)? | b(3)? << 8, 4),
+        0x4e => (b(2)? | b(3)? << 8 | b(4)? << 16 | b(5)? << 24, 6),
+        _ => return None,
+    };
+    if sc.len() != at.checked_add(len)? {
+        return None;
+    }
+    Some(&sc[at..])
+}
+
+/// What the pool's next block would say for this checker's slot
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Seen {
+    /// the bundle its M4 upvotes
+    pub backs: Option<String>,
+    /// its M4 downvotes every bundle (ALARM)
+    pub alarm: bool,
+    /// bundles its M3s propose
+    pub proposes: Vec<String>,
+}
+
+/// scripts: the coinbase's outputs. active: GetSidechains' slots, in its order, which is the order the enforcer builds an M4 in
+/// (enforcer ecash-mainnet-4, lib/block_producer/coinbase.rs). pending: this slot's bundles in eCash's order, at the template's own tip. An error is
+/// a template that doesn't read.
+pub fn seen(scripts: &[Vec<u8>], slot: i64, active: &[i64], pending: &[String]) -> Result<Seen, String> {
+    let mut out = Seen::default();
+    let mut m4s = 0;
+    let at = active.iter().position(|x| *x == slot);
+    for sc in scripts {
+        let d = match pushed(sc) {
+            Some(d) => d,
+            None => continue,
+        };
+        if d.len() == 37 && d[..4] == M3_TAG {
+            if d[4] as i64 == slot {
+                out.proposes.push(hex(&d[5..]));
+            }
+        } else if d.len() >= 5 && d[..4] == M4_TAG {
+            m4s += 1;
+            let votes = &d[5..];
+            let (w, abstain, alarm) = match d[4] {
+                1 => (1, 0xff, 0xfe),
+                2 => (2, 0xffff, 0xfffe),
+                k => return Err(format!("an M4 of a kind the enforcer doesn't make ({})", k)), // repeat-previous, leading-by-50
+            };
+            if votes.len() != w * active.len() {
+                return Err(format!("an M4 with {} bytes of votes for {} active sidechains", votes.len(), active.len()));
+            }
+            let i = match at {
+                Some(i) => i,
+                None => continue,
+            };
+            let v = if w == 1 { votes[i] as usize } else { votes[2 * i] as usize | (votes[2 * i + 1] as usize) << 8 };
+            if v == alarm {
+                out.alarm = true;
+            } else if v != abstain {
+                out.backs = Some(pending.get(v).cloned().ok_or_else(|| format!("an M4 upvote for bundle {} of {} pending", v, pending.len()))?);
+            }
+        }
+    }
+    if m4s > 1 {
+        return Err("more than one M4".into());
+    }
+    Ok(out)
+}
+
+/// The one rule: for its slot, the enforcer may back or propose only the bundle SideSnark judges valid now. -> why not, and the
+/// bundle at fault; None if it holds. A missing vote breaks nothing.
+pub fn fault(sn: &Seen, want: Option<&str>) -> Option<(String, Option<String>)> {
+    if sn.alarm {
+        return Some(("the enforcer's next block would downvote every bundle of its slot (alarm)".into(), None));
+    }
+    if let Some(b) = &sn.backs {
+        if Some(b.as_str()) != want {
+            return Some((format!("the enforcer's next block would back bundle {}, which this checker doesn't judge valid now", shown(b)), Some(b.clone())));
+        }
+    }
+    for p in &sn.proposes {
+        if Some(p.as_str()) != want {
+            return Some((format!("the enforcer's next block would propose bundle {}, which this checker doesn't judge valid now", shown(p)), Some(p.clone())));
+        }
+    }
+    None
+}
+
+/// a bundle ID as people see them (display order), shortened
+fn shown(h: &str) -> String {
+    unhex(h).map(|b| disp(&b).chars().take(16).collect()).unwrap_or_else(|_| h.chars().take(16).collect())
+}
+
+/// The template, read at a tip nothing moved from, for every slot the program watches: for each slot in turn, (its pending bundles,
+/// what the next block says for it), from one template. None if eCash moved while it read (it asks again at the next poll). Err(text)
+/// if the template doesn't read.
+#[allow(clippy::type_complexity)]
+pub fn look_all(enf: &dyn Rpc, templates: &dyn Rpc, slots: &[i64]) -> Result<Option<Result<Vec<(Vec<String>, Seen)>, String>>, CallFailed> {
+    let tip = |e: &dyn Rpc| -> Result<String, CallFailed> {
+        let r = e.v("GetChainTip", &obj(vec![]))?;
+        let h = dget(&r, "blockHeaderInfo")?.ok_or_else(|| odd("KeyError 'blockHeaderInfo'"))?;
+        let h = dget(h, "blockHash")?.ok_or_else(|| odd("KeyError 'blockHash'"))?;
+        Ok(dget(h, "hex")?.and_then(|x| x.as_str()).ok_or_else(|| odd("KeyError 'hex'"))?.to_string())
+    };
+    let t1 = tip(enf)?;
+    let mut pendings = vec![];
+    for slot in slots {
+        let r = enf.v("GetWithdrawalBundleProposals", &obj(vec![("sidechainId", int(*slot))]))?;
+        let mut pending = vec![];
+        if let Some(a) = dget(&r, "proposals")? {
+            for x in a.as_arr().ok_or_else(|| odd("TypeError proposals isn't a list"))? {
+                let id = dget(x, "m6id")?.ok_or_else(|| odd("KeyError 'm6id'"))?;
+                pending.push(dget(id, "hex")?.and_then(|h| h.as_str()).ok_or_else(|| odd("KeyError 'hex'"))?.to_string());
+            }
+        }
+        pendings.push(pending);
+    }
+    let r = enf.v("GetSidechains", &obj(vec![]))?;
+    let mut active = vec![];
+    if let Some(a) = dget(&r, "sidechains")? {
+        for x in a.as_arr().ok_or_else(|| odd("TypeError sidechains isn't a list"))? {
+            active.push(match dget(x, "sidechainNumber")? {
+                None => 0, // the enforcer leaves 0 out
+                Some(n) => n.as_int().ok_or_else(|| odd("ValueError a slot that isn't a number"))?,
+            });
+        }
+    }
+    let tpl = templates.call("Templates", "getblocktemplate", &template_request())?;
+    let t2 = tip(enf)?;
+    let prev = dget(&tpl, "previousblockhash")?.and_then(|x| x.as_str()).map(|x| x.to_string());
+    if t1 != t2 || prev.as_deref() != Some(t1.as_str()) {
+        return Ok(None);
+    }
+    let data = dget(&tpl, "coinbasetxn")?.and_then(|c| c.get("data")).and_then(|d| d.as_str());
+    let read = match data {
+        None => Err("no coinbasetxn".to_string()),
+        Some(d) => unhex(d).and_then(|tx| output_scripts(&tx)).and_then(|sc| {
+            let mut out = vec![];
+            for (slot, pending) in slots.iter().zip(pendings) {
+                let sn = seen(&sc, *slot, &active, &pending)?;
+                out.push((pending, sn));
+            }
+            Ok(out)
+        }),
+    };
+    Ok(Some(read))
+}
+
+// ---------------------------------------------------------------- the mode's state in a running checker
+pub struct Known {
+    pub rec: Rec,
+    /// the enforcer is at KNOWN, set by this checker, and its last check held
+    pub up: bool,
+    /// from a start until it first goes down from up: once down, KNOWN comes back only at a restart
+    pub may_restore: bool,
+    /// the last check couldn't be made (eCash moved, or acks it removed may not show yet): again at the next poll
+    pub recheck: bool,
+    /// what the template showed for each slot at the last check, for status.json
+    pub last: std::collections::BTreeMap<i64, Seen>,
+    /// down: what keeps KNOWN off this cycle, said each cycle and shown in status.json
+    pub until: Option<String>,
+    /// the enforcer's template server (settings: template_addr)
+    pub templates: Box<dyn Rpc>,
+}
+
+impl Known {
+    /// from the record a stop, a crash or the watchdog left; a start always begins down
+    pub fn new(dir: &str, templates: Box<dyn Rpc>) -> (Known, Option<String>) {
+        let (rec, said) = match read_rec(dir) {
+            Ok(Some(r)) => (r, None),
+            Ok(None) => (Rec::default(), None),
+            Err(e) => (Rec::default(), Some(format!("known mode: its record can't be read ({}): starting from an empty one. A bundle it handed over before may now count as a stranger's, which only keeps KNOWN off", e))),
+        };
+        (Known { rec, up: false, may_restore: true, recheck: false, last: Default::default(), until: None, templates }, said)
+    }
+}
+
+/// At start, before it sets NONE: if the enforcer is at KNOWN, any bundle its next block would back or propose for this slot that this
+/// checker didn't hand over goes into the record's bad list, and KNOWN isn't put back while it is pending: the start goes on, down, at
+/// NONE. A template it can't read doesn't hold the start up either (it would leave KNOWN in place meanwhile): it starts down, and puts
+/// KNOWN back only once a template reads clean. Then the record says down, written before the caller sets NONE. Err only if the enforcer
+/// itself doesn't answer, when NONE can't be set anyway. -> what to say
+#[cfg(test)] // the one-chain form; the program uses the one for every watched slot
+pub fn at_start(enf: &dyn Rpc, templates: &dyn Rpc, dir: &str, slot: i64) -> Result<Vec<String>, CallFailed> {
+    at_start_all(enf, templates, dir, &[slot])
+}
+
+/// at_start for every slot of a program of several chains: one record, one template
+pub fn at_start_all(enf: &dyn Rpc, templates: &dyn Rpc, dir: &str, slots: &[i64]) -> Result<Vec<String>, CallFailed> {
+    let mut said = vec![];
+    let mut rec = match read_rec(dir) {
+        Ok(r) => r.unwrap_or_default(),
+        Err(e) => {
+            said.push(format!("ALARM: known mode: its record can't be read ({}): starting from an empty one", e));
+            Rec::default()
+        }
+    };
+    let st = enf.p("GetBlockProducerState", &obj(vec![]))?;
+    if dget(&st, "withdrawalBundlePolicy")?.and_then(|p| p.as_str()) == Some(KNOWN) {
+        let mut tries = 0;
+        let looked = loop {
+            match look_all(enf, templates, slots) {
+                // eCash moved while it read
+                Ok(None) if tries < 20 => std::thread::sleep(Duration::from_millis(200)),
+                Ok(None) => break Err("eCash kept moving while it read".to_string()),
+                Ok(Some(Ok(x))) => break Ok(x),
+                Ok(Some(Err(e))) => break Err(format!("it doesn't read: {}", e)),
+                Err(e) => break Err(e.0.chars().take(200).collect()),
+            }
+            tries += 1;
+        };
+        let sns: Vec<(i64, Seen)> = match looked {
+            Ok(v) => slots.iter().cloned().zip(v.into_iter().map(|x| x.1)).collect(),
+            Err(e) => {
+                said.push(format!("ALARM: known mode: can't check the enforcer's template at start ({}): starting at NONE. KNOWN comes back only once a template reads clean; template_addr must be the enforcer's template server, the one the pool mines from", e));
+                vec![]
+            }
+        };
+        for (slot, sn) in &sns {
+            for x in sn.backs.iter().chain(sn.proposes.iter()) {
+                if !rec.handed.contains(x) && !rec.bad.contains(x) {
+                    rec.bad.push(x.clone());
+                    said.push(format!(
+                        "ALARM: known mode: the enforcer stores bundle {} for slot {}, which this checker didn't hand over, and its next block would {} it. KNOWN stays off (NONE) while that bundle is pending or proposed: a stored bundle can't be removed",
+                        shown(x),
+                        slot,
+                        if sn.backs.as_ref() == Some(x) { "back" } else { "propose" }
+                    ));
+                }
+            }
+        }
+    }
+    if rec.down.is_none() {
+        rec.down = Some("starting: a start begins at NONE, and KNOWN comes back once clean".into());
+    }
+    if let Err(e) = write_rec(dir, &rec) {
+        said.push(format!("ALARM: known mode: its record can't be written ({}): setting NONE anyway", e));
+    }
+    Ok(said)
+}
+
+/// At an end (a stop, a crash) or from the watchdog: the record says down, written before the caller sets NONE. One already down is
+/// kept. -> what to say if it can't be written
+pub fn down_at(dir: &str, why: &str) -> Option<String> {
+    let mut rec = match read_rec(dir) {
+        Ok(Some(r)) if r.down.is_some() => return None,
+        Ok(r) => r.unwrap_or_default(),
+        Err(e) => return Some(format!("known mode: its record can't be read ({}), and is left: setting NONE anyway", e)),
+    };
+    rec.down = Some(why.to_string());
+    write_rec(dir, &rec).err().map(|e| format!("known mode: its record can't be written ({}): setting NONE anyway", e))
+}
+
+/// what an end says: the NONE outlasts the checker, on purpose
+pub fn note(dir: &str) -> String {
+    format!("known mode: the enforcer's bundle policy stays at NONE ({}) until a restarted checker finds it clean and puts KNOWN back{}", GLOBAL, match read_rec(dir) {
+        Ok(Some(r)) if !r.bad.is_empty() => format!(". Bundles it didn't hand over, which keep KNOWN off while pending: {}", r.bad.iter().map(|b| shown(b)).collect::<Vec<_>>().join(", ")),
+        _ => String::new(),
+    })
+}
+
+// ---------------------------------------------------------------- one decision for every chain the program watches
+// One program watches every chain the miner backs, and the bundle policy is the enforcer's, for every sidechain: so the
+// mode makes one decision for all of them. KNOWN only while every chain's check is clean; any chain's trouble takes it down, named in the
+// why. A program of one chain is a group of one, and says what it always said. The mode's state is kept by the first chain and lent to
+// each in turn, for what that chain does itself (its ack-mode vote, its hand-overs, its record pruning).
+
+/// a chain's bundle to back, and its transaction, from its cycle
+pub type Want = (Option<H32>, Option<Vec<u8>>);
+
+fn kn(cs: &[Checker]) -> &Known {
+    cs[0].known.as_ref().unwrap()
+}
+fn kn_mut(cs: &mut [Checker]) -> &mut Known {
+    cs[0].known.as_mut().unwrap()
+}
+/// run f on chain i with the mode's state lent to it
+fn lend<R>(cs: &mut [Checker], i: usize, f: impl FnOnce(&mut Checker) -> R) -> R {
+    if i == 0 {
+        return f(&mut cs[0]);
+    }
+    cs[i].known = cs[0].known.take();
+    let r = f(&mut cs[i]);
+    cs[0].known = cs[i].known.take();
+    r
+}
+/// said for the whole program, not one chain
+fn gsay(cs: &mut [Checker], kind: &str, text: &str, once: Option<String>) {
+    let t = std::mem::take(&mut cs[0].tag);
+    cs[0].say(kind, text, once);
+    cs[0].tag = t;
+}
+/// a chain's trouble, named when there are several
+fn named(cs: &[Checker], i: usize, text: &str) -> String {
+    if cs.len() == 1 {
+        text.to_string()
+    } else {
+        format!("slot {}: {}", cs[i].slot, text)
+    }
+}
+fn slots_of(cs: &[Checker]) -> Vec<i64> {
+    cs.iter().map(|c| c.slot).collect()
+}
+fn until_all(cs: &mut [Checker], why: &str) {
+    kn_mut(cs).until = Some(why.to_string());
+}
+fn set_last(cs: &mut [Checker], got: &[(Vec<String>, Seen)]) {
+    let slots = slots_of(cs);
+    kn_mut(cs).last = slots.into_iter().zip(got.iter().map(|x| x.1.clone())).collect();
+}
+/// each chain's ack-mode vote, in turn
+fn vote_all(cs: &mut [Checker], wants: &[Want], with_tx: bool) -> Result<Vec<bool>, CallFailed> {
+    let mut out = vec![];
+    for (i, (w, tx)) in wants.iter().enumerate() {
+        let tx = if with_tx { tx.clone() } else { None };
+        out.push(lend(cs, i, |c| c.vote(*w, tx.as_deref()))?);
+    }
+    Ok(out)
+}
+/// the explicit acks for watched slots: (which chain, its m6id as the enforcer gave it, hex)
+fn acks_of(cs: &[Checker], st: &Value) -> Result<Vec<(usize, Value, String)>, CallFailed> {
+    let mut out = vec![];
+    if let Some(a) = dget(st, "explicitBundleAcks")? {
+        for x in a.as_arr().ok_or_else(|| odd("TypeError acks isn't a list"))? {
+            let sc = dget(x, "sidechainNumber")?.map(|v| v.as_int().ok_or_else(|| odd("ValueError a slot that isn't a number"))).transpose()?.unwrap_or(0);
+            if let Some(i) = cs.iter().position(|c| c.slot == sc) {
+                let id = dget(x, "m6id")?.ok_or_else(|| odd("KeyError 'm6id'"))?.clone();
+                let h = dget(&id, "hex")?.and_then(|h| h.as_str()).unwrap_or("").to_string();
+                out.push((i, id, h));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Down: the record first, then NONE (unless someone else already set it), then ack mode for every watched slot. Said loudly.
+fn known_down_all(cs: &mut [Checker], why: &str, bad: Option<String>, set_none: bool) -> Result<(), CallFailed> {
+    let k = kn_mut(cs);
+    if let Some(b) = bad {
+        if !k.rec.bad.contains(&b) {
+            k.rec.bad.push(b);
+        }
+    }
+    k.rec.down = Some(why.to_string());
+    if k.up {
+        k.may_restore = false;
+    }
+    k.up = false;
+    cs[0].known_keep();
+    if set_none {
+        cs[0].act("SetWithdrawalBundlePolicy", &obj(vec![("policy", s(NONE))]), false)?;
+    }
+    for c in cs.iter_mut() {
+        c.set = Some(Default::default()); // ack mode starts from no acks of its own
+    }
+    let whose = if cs.len() == 1 { format!("slot {}'s valid bundles", cs[0].slot) } else { format!("the valid bundles of every chain it watches ({})", slots_or(&slots_of(cs))) };
+    let t = format!("known mode: {}. The enforcer's bundle policy is NONE: {}. This checker backs {} by explicit ack meanwhile, and puts KNOWN back only after a restart, once clean", why, GLOBAL, whose);
+    gsay(cs, "ALARM", &t, None);
+    Ok(())
+}
+
+/// Known mode's vote for every chain the program watches, in place of each one's vote(). cs[0] keeps the mode's state. -> for each
+/// chain, whether the bundle it wants is pending and backed
+pub fn known_vote_all(cs: &mut [Checker], wants: &[Want]) -> Result<Vec<bool>, CallFailed> {
+    let n = cs.len();
+    kn_mut(cs).recheck = false;
+    for i in 0..n {
+        lend(cs, i, |c| c.known_prune());
+    }
+    if !kn(cs).up {
+        let listed = vote_all(cs, wants, true)?;
+        let r = if kn(cs).may_restore {
+            known_restore_all(cs, wants, &listed)?
+        } else {
+            until_all(cs, "it went down while running: KNOWN comes back only at a restart, once clean");
+            listed
+        };
+        let k = kn(cs);
+        if !k.up {
+            let t = format!("known mode: down ({}); KNOWN stays off: {}", k.rec.down.as_deref().unwrap_or("?"), k.until.as_deref().unwrap_or("?"));
+            gsay(cs, "info", &t, None);
+        }
+        return Ok(r);
+    }
+    let st = cs[0].enf.p("GetBlockProducerState", &obj(vec![]))?;
+    let pol = dget(&st, "withdrawalBundlePolicy")?.and_then(|p| p.as_str()).unwrap_or("").to_string();
+    if pol != KNOWN {
+        let none = pol == NONE;
+        let why = match (none, read_rec(&cs[0].cfg.gdir)) {
+            // the watchdog's, when this checker was silent too long (a slow block, say): its record says so
+            (true, Ok(Some(Rec { down: Some(w), .. }))) => format!("NONE was set while this checker was up ({})", w),
+            (true, _) => "someone else set the bundle policy to NONE: left as it is".to_string(),
+            (false, _) => format!("someone set the bundle policy to {}", pol),
+        };
+        known_down_all(cs, &why, None, !none)?;
+        return vote_all(cs, wants, true);
+    }
+    // an explicit ack wins over KNOWN: none of its own while up, so any for a watched slot is someone else's
+    let mut removed = false;
+    for (i, id, h) in acks_of(cs, &st)? {
+        cs[i].say("ALARM", &format!("someone added a vote for {}: removed", shown(&h)), None);
+        let sl = cs[i].slot;
+        cs[i].act("SetWithdrawalBundleAck", &obj(vec![("sidechainNumber", int(sl)), ("m6id", id), ("ack", Value::Bool(false))]), false)?;
+        removed = true;
+    }
+    if let Some(i) = cs.iter().position(|c| c.in_doubt.is_some()) {
+        let why = named(cs, i, &format!("in doubt: {}", cs[i].in_doubt.clone().unwrap_or_default()));
+        known_down_all(cs, &why, None, true)?;
+        return vote_all(cs, wants, true);
+    }
+    let ws: Vec<Option<String>> = wants.iter().map(|w| w.0.map(|x| hex(&x))).collect();
+    let slots = slots_of(cs);
+    let got = match look_all(cs[0].enf.as_ref(), kn(cs).templates.as_ref(), &slots)? {
+        None => {
+            kn_mut(cs).recheck = true;
+            return Ok(vec![false; n]);
+        }
+        Some(Err(e)) => {
+            known_down_all(cs, &format!("the enforcer's template doesn't read ({})", e), None, true)?;
+            return vote_all(cs, wants, true);
+        }
+        Some(Ok(x)) => x,
+    };
+    if removed {
+        // a cached template may not show the removal yet
+        kn_mut(cs).recheck = true;
+    } else {
+        for i in 0..n {
+            if let Some((why, bad)) = fault(&got[i].1, ws[i].as_deref()) {
+                set_last(cs, &got);
+                let why = named(cs, i, &why);
+                known_down_all(cs, &why, bad, true)?;
+                return vote_all(cs, wants, true);
+            }
+        }
+    }
+    let (mut out, mut listed) = (vec![], vec![]);
+    for i in 0..n {
+        let (pending, sn) = &got[i];
+        let l = ws[i].as_ref().map(|w| pending.contains(w)).unwrap_or(false);
+        if let (Some(w), true) = (&ws[i], l) {
+            if sn.backs.as_ref() != Some(w) {
+                cs[i].say("info", &format!("the enforcer doesn't back bundle {} yet", shown(w)), Some(format!("not backed {}", w)));
+            }
+        }
+        out.push(l && sn.backs == ws[i]);
+        listed.push(l);
+    }
+    set_last(cs, &got);
+    for (i, (w, tx)) in wants.iter().enumerate() {
+        let l = listed[i];
+        lend(cs, i, |c| c.known_hand(*w, tx.as_deref(), l));
+    }
+    Ok(out)
+}
+
+/// Down, at the start of a run: put KNOWN back at the first cycle that finds every chain clean. Clean: no doubt in judging; no bundle of
+/// the bad list pending or proposed; the template shows what this checker set while down. Then it removes its own acks, sets KNOWN and
+/// checks a template at once; a check that fails goes down again. -> as vote_all()
+fn known_restore_all(cs: &mut [Checker], wants: &[Want], listed: &[bool]) -> Result<Vec<bool>, CallFailed> {
+    let n = cs.len();
+    if let Some(i) = cs.iter().position(|c| c.in_doubt.is_some()) {
+        let t = named(cs, i, &format!("in doubt: {}", cs[i].in_doubt.clone().unwrap_or_default()));
+        until_all(cs, &t);
+        return Ok(listed.to_vec());
+    }
+    let slots = slots_of(cs);
+    // ack mode doesn't need the template: a call that fails costs only the restore, not the cycle (and its heartbeat)
+    let looked = match look_all(cs[0].enf.as_ref(), kn(cs).templates.as_ref(), &slots) {
+        Ok(x) => x,
+        Err(e) => {
+            let t: String = e.0.chars().take(200).collect();
+            gsay(cs, "ALARM", &format!("known mode: can't look at the enforcer's template ({}): KNOWN stays off", t), Some(format!("can't look {}", t)));
+            until_all(cs, &format!("can't look at the enforcer's template ({})", t));
+            return Ok(listed.to_vec());
+        }
+    };
+    let got = match looked {
+        None => {
+            kn_mut(cs).recheck = true;
+            until_all(cs, "eCash moved while it read the template: it looks again at once");
+            return Ok(listed.to_vec());
+        }
+        Some(Err(e)) => {
+            gsay(cs, "ALARM", &format!("known mode: the enforcer's template doesn't read ({}): KNOWN stays off", e), Some(format!("unreadable {}", e)));
+            until_all(cs, &format!("the enforcer's template doesn't read ({})", e));
+            return Ok(listed.to_vec());
+        }
+        Some(Ok(x)) => x,
+    };
+    let held: Vec<String> = kn(cs).rec.bad.iter().filter(|b| got.iter().any(|(pending, sn)| pending.contains(b) || sn.proposes.contains(b))).cloned().collect();
+    if !held.is_empty() {
+        let list = held.iter().map(|b| shown(b)).collect::<Vec<_>>().join(", ");
+        let t = format!("known mode: KNOWN stays off while bundles it didn't judge valid are pending or proposed: {}", list);
+        gsay(cs, "info", &t, Some(t.clone()));
+        until_all(cs, &format!("bundles it didn't judge valid are pending or proposed: {}", list));
+        return Ok(listed.to_vec());
+    }
+    // the template must show what this checker set while down: NONE, and its own ack if the bundle it judges valid is pending. If
+    // not, the template server isn't this enforcer's (or a template cache still shows an older choice), and KNOWN would steer
+    // nothing the pool mines
+    for i in 0..n {
+        let sn = &got[i].1;
+        let own = if listed[i] { wants[i].0.map(|x| hex(&x)) } else { None };
+        if sn.backs != own || sn.alarm {
+            let shows = if sn.alarm { "a vote against every bundle".to_string() } else { sn.backs.as_ref().map(|b| format!("a vote for {}", shown(b))).unwrap_or_else(|| "no vote".into()) };
+            let set = own.as_ref().map(|b| format!("its ack for {}", shown(b))).unwrap_or_else(|| "no vote".into());
+            let t = format!("the enforcer's template shows {} for slot {} where this checker set {}: template_addr must be this enforcer's template server (its --serve-rpc-addr), the one the pool mines from; a template cache delays it too", shows, cs[i].slot, set);
+            gsay(cs, "ALARM", &format!("known mode: {}. KNOWN stays off", t), Some(format!("not its template {}", t)));
+            until_all(cs, &t);
+            return Ok(listed.to_vec());
+        }
+    }
+    // its own acks first: an explicit ack wins over KNOWN, and would hide what KNOWN backs
+    let st = cs[0].enf.p("GetBlockProducerState", &obj(vec![]))?;
+    for (i, id, _) in acks_of(cs, &st)? {
+        let sl = cs[i].slot;
+        cs[i].act("SetWithdrawalBundleAck", &obj(vec![("sidechainNumber", int(sl)), ("m6id", id), ("ack", Value::Bool(false))]), false)?;
+    }
+    for c in cs.iter_mut() {
+        c.set = Some(Default::default());
+    }
+    cs[0].act("SetWithdrawalBundlePolicy", &obj(vec![("policy", s(KNOWN))]), false)?;
+    let ws: Vec<Option<String>> = wants.iter().map(|w| w.0.map(|x| hex(&x))).collect();
+    let checked = match look_all(cs[0].enf.as_ref(), kn(cs).templates.as_ref(), &slots) {
+        Ok(Some(Ok(x))) => Ok(x),
+        Ok(Some(Err(e))) => Err(format!("the enforcer's template doesn't read ({})", e)),
+        Ok(None) => Err(String::new()),
+        Err(e) => Err(format!("the enforcer didn't answer ({})", e.0.chars().take(100).collect::<String>())),
+    };
+    match checked {
+        Ok(got) => {
+            for i in 0..n {
+                if let Some((why, bad)) = fault(&got[i].1, ws[i].as_deref()) {
+                    set_last(cs, &got);
+                    let why = named(cs, i, &why);
+                    known_down_all(cs, &why, bad, true)?;
+                    until_all(cs, &format!("the check after setting KNOWN found trouble: {}", why));
+                    return vote_all(cs, wants, false);
+                }
+            }
+            let out: Vec<bool> = (0..n).map(|i| ws[i].as_ref().map(|w| got[i].0.contains(w)).unwrap_or(false) && got[i].1.backs == ws[i]).collect();
+            set_last(cs, &got);
+            let k = kn_mut(cs);
+            k.up = true;
+            k.until = None;
+            k.rec.down = None;
+            cs[0].known_keep();
+            let t = if n == 1 {
+                format!("known mode: the enforcer's bundle policy is KNOWN again, and its next block backs or proposes nothing for slot {} but the bundle this checker judges valid", cs[0].slot)
+            } else {
+                format!("known mode: the enforcer's bundle policy is KNOWN again, and its next block backs or proposes nothing for {} but the bundle this checker judges valid for that slot", slots_or(&slots))
+            };
+            gsay(cs, "info", &t, None);
+            Ok(out)
+        }
+        Err(e) => {
+            // unchecked: back to NONE at once, and try again later (eCash moved while it read, or a call failed)
+            cs[0].act("SetWithdrawalBundlePolicy", &obj(vec![("policy", s(NONE))]), false)?;
+            kn_mut(cs).recheck = true;
+            until_all(cs, &if e.is_empty() { "eCash moved while it checked the template after setting KNOWN: again at once".to_string() } else { format!("it couldn't check the template after setting KNOWN ({})", e) });
+            if !e.is_empty() {
+                gsay(cs, "ALARM", &format!("known mode: KNOWN set back to NONE: it couldn't check the template ({})", e), None);
+            }
+            vote_all(cs, wants, false)
+        }
+    }
+}
+
+/// what status.json shows of the mode for the whole program: as one chain's, with what the template showed for each slot
+pub fn known_status_all(cs: &[Checker]) -> Value {
+    let k = match &cs[0].known {
+        None => return Value::Null,
+        Some(k) => k,
+    };
+    let seen = |x: Option<&Seen>| {
+        obj(vec![
+            ("backs", x.and_then(|x| x.backs.as_ref()).map(|b| s(&shown(b))).unwrap_or(Value::Null)),
+            ("proposes", Value::Arr(x.map(|x| x.proposes.iter().map(|p| s(&shown(p))).collect()).unwrap_or_default())),
+        ])
+    };
+    obj(vec![
+        ("state", s(if k.up { "up" } else { "down" })),
+        ("why", k.rec.down.as_ref().map(|w| s(w)).unwrap_or(Value::Null)),
+        ("until", if k.up { Value::Null } else { k.until.as_ref().map(|w| s(w)).unwrap_or(Value::Null) }),
+        ("slots", Value::Obj(cs.iter().map(|c| (c.slot.to_string(), seen(k.last.get(&c.slot)))).collect())),
+        ("bad", Value::Arr(k.rec.bad.iter().map(|b| s(&shown(b))).collect())),
+    ])
+}
+
+impl Checker {
+    /// keep the record on disk; a write that fails is said, and costs nothing else: down still sets NONE (the guard's order)
+    fn known_keep(&mut self) -> bool {
+        let r = self.known.as_ref().unwrap().rec.clone();
+        match write_rec(&self.cfg.gdir, &r) {
+            Ok(()) => true,
+            Err(e) => {
+                self.say("ALARM", &format!("known mode: its record can't be written ({})", e), None);
+                false
+            }
+        }
+    }
+
+    /// Before a hand-over: the bundle goes into the record first, so a hand-over whose answer is lost is never taken for a stranger's.
+    /// -> false for a chain it may not hand bundles over for (refuses_hand_over), in either mode, or if the record can't be written: then
+    /// it doesn't hand over. Otherwise always true outside known mode.
+    pub fn may_hand(&mut self, id: &H32) -> bool {
+        if self.refuses_hand_over() {
+            return false;
+        }
+        let h = hex(id);
+        match self.known.as_mut() {
+            None => true,
+            Some(k) if k.rec.handed.contains(&h) => true,
+            Some(k) => {
+                k.rec.handed.push(h);
+                let n = k.rec.handed.len();
+                if n > HANDED_MAX {
+                    k.rec.handed.drain(..n - HANDED_MAX);
+                }
+                self.known_keep()
+            }
+        }
+    }
+
+    /// Known mode's vote for a program of one chain, in place of vote(). -> whether the bundle it wants is pending and backed
+    pub fn known_vote(&mut self, want: Option<H32>, tx: Option<&[u8]>) -> Result<bool, CallFailed> {
+        Ok(known_vote_all(std::slice::from_mut(self), &[(want, tx.map(|t| t.to_vec()))])?[0])
+    }
+
+    /// Hand the bundle it judges valid to the enforcer, as ack mode's propose does: once eCash has listed it, never again. A
+    /// hand-over that fails ends nothing: nothing stored means nothing backed. It tries again after propose_every blocks.
+    fn known_hand(&mut self, want: Option<H32>, tx: Option<&[u8]>, listed: bool) {
+        let (wb, tx) = match (want, tx) {
+            (Some(w), Some(t)) if !listed => (w, t),
+            _ => return,
+        };
+        if !self.eca.history(&wb).is_empty() || (self.eca.chain.len() as i64 - self.sent_at) < self.cfg.propose_every || self.refuses_hand_over() {
+            return;
+        }
+        self.sent_at = self.eca.chain.len() as i64;
+        if !self.may_hand(&wb) {
+            self.say("ALARM", &format!("didn't hand over bundle {}: its record can't be written", &disp(&wb)[..16]), None);
+            return;
+        }
+        let req = obj(vec![("sidechainId", int(self.slot)), ("transaction", s(&crate::checker::base64(tx)))]);
+        match self.act("ProposeWithdrawalBundle", &req, true) {
+            Ok(_) => self.say("info", &format!("handed bundle {} to the enforcer", &disp(&wb)[..16]), None),
+            Err(e) => {
+                let t: String = e.0.chars().take(200).collect();
+                self.say("ALARM", &format!("handing bundle {} to the enforcer failed: {}. It tries again in {} blocks", &disp(&wb)[..16], t, self.cfg.propose_every), None);
+            }
+        }
+    }
+
+    /// bundles eCash has settled leave both lists: the enforcer keeps a paid one as a tombstone it never backs, and a failed one comes
+    /// back only if someone stores it again, which shows
+    fn known_prune(&mut self) {
+        let done = |c: &Checker, h: &str| unhex(h).map(|b| c.eca.history(&b).iter().any(|e| e == "succeeded" || e == "failed")).unwrap_or(false);
+        let r = self.known.as_ref().unwrap().rec.clone();
+        let handed: Vec<String> = r.handed.iter().filter(|h| !done(self, h)).cloned().collect();
+        let bad: Vec<String> = r.bad.iter().filter(|h| !done(self, h)).cloned().collect();
+        if handed != r.handed || bad != r.bad {
+            let k = self.known.as_mut().unwrap();
+            k.rec.handed = handed;
+            k.rec.bad = bad;
+            self.known_keep();
+        }
+    }
+
+
+    /// Hand-overs (known mode's, and ack mode's propose) only for FreeBank's kind of chain with a header that names its bundle: an
+    /// allow-list (format.rs Kind). Thunder's own nodes propose its bundles, on Thunder's schedule, so
+    /// none is handed over. -> true if it may not hand over; said
+    /// once
+    pub fn refuses_hand_over(&mut self) -> bool {
+        if self.f.kind == Kind::FreeBank && self.f.header_names_bundle {
+            return false;
+        }
+        let why = if self.f.kind != Kind::FreeBank {
+            format!("its data file's kind is {:?}, and only FreeBank's kind is allowed", self.f.kind)
+        } else {
+            "its headers don't name its bundle (its data file has no \"bundle\" field)".to_string()
+        };
+        let t = format!(
+            "slot {}: {}, so this checker hands the enforcer no bundle for it: the chain's own nodes propose its bundles{}",
+            self.slot,
+            why,
+            if self.cfg.known { ". Known mode still guards against bundles it didn't hand over; KNOWN backs only what this enforcer stores, so while up this pool backs none of the slot's bundles" } else { "" }
+        );
+        self.say("info", &t, Some("no hand-over".into()));
+        true
+    }
+
+    pub fn known_recheck(&self) -> bool {
+        self.known.as_ref().map(|k| k.recheck).unwrap_or(false)
+    }
+
+    /// for status.json
+    pub fn known_status(&self) -> Value {
+        match &self.known {
+            None => Value::Null,
+            Some(k) => obj(vec![
+                ("state", s(if k.up { "up" } else { "down" })),
+                ("why", k.rec.down.as_ref().map(|w| s(w)).unwrap_or(Value::Null)),
+                ("until", if k.up { Value::Null } else { k.until.as_ref().map(|w| s(w)).unwrap_or(Value::Null) }),
+                ("backs", k.last.get(&self.slot).and_then(|x| x.backs.as_ref()).map(|b| s(&shown(b))).unwrap_or(Value::Null)),
+                ("proposes", Value::Arr(k.last.get(&self.slot).map(|x| x.proposes.iter().map(|p| s(&shown(p))).collect()).unwrap_or_default())),
+                ("bad", Value::Arr(k.rec.bad.iter().map(|b| s(&shown(b))).collect())),
+            ]),
+        }
+    }
+}
