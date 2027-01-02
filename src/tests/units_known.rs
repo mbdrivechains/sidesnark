@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::format::Kind;
-use crate::known::{at_start, down_at, fault, output_scripts, read_rec, seen, write_rec, Rec, Seen, KNOWN, NONE};
+use crate::known::{at_start, down_at, fault, output_scripts, read_rec, seen, write_rec, Rec, Seen, KNOWN, NONE, RECOVER_BLOCKS, RESTORE_MAX, RESTORE_WINDOW};
 use crate::util::disp;
 
 const ALL: &str = "WITHDRAWAL_BUNDLE_POLICY_ALL";
@@ -552,7 +552,7 @@ fn a_restore_that_finds_a_stranger_goes_down_again() {
 }
 
 #[test]
-fn once_down_it_stays_down_until_a_restart() {
+fn once_down_it_stays_down_until_clean_blocks_or_a_restart() {
     let mut k = K::up();
     k.e().stored = vec![x()];
     k.vote(Some(A)).unwrap();
@@ -769,10 +769,10 @@ fn down_it_says_why_each_cycle() {
         assert_eq!(lines(&k).len(), i, "one line a cycle");
     }
     let l = lines(&k).pop().unwrap();
-    assert!(l.contains("would propose bundle") && l.contains("only at a restart"), "{}", l);
+    assert!(l.contains("would propose bundle") && l.contains("tries to put KNOWN back after 6 clean eCash blocks"), "{}", l);
     let st = k.c.known_status();
     assert!(st.get("why").unwrap().as_str().unwrap().contains("would propose bundle"));
-    assert!(st.get("until").unwrap().as_str().unwrap().contains("only at a restart"));
+    assert!(st.get("until").unwrap().as_str().unwrap().contains("tries to put KNOWN back after 6 clean eCash blocks"));
     // restarted: what keeps it down now, each cycle, until it is clean
     k.restart();
     k.vote(Some(A)).unwrap();
@@ -975,4 +975,296 @@ fn prune_on_a_mainnet_length_chain() {
     let per_id = t.elapsed().as_secs_f64();
     eprintln!("prune, one pass: {:.3} s; the old way (one pass a bundle, {} bundles): about {:.1} s", one_pass, crate::known::HANDED_MAX + 1, per_id * (crate::known::HANDED_MAX + 1) as f64);
     assert_eq!(k.c.known.as_ref().unwrap().rec.handed.len(), crate::known::HANDED_MAX, "none settled, none dropped");
+}
+
+// ---------------------------------------------------------------- coming back by itself after a down while running
+/// n new eCash blocks, with a vote after each
+fn blocks(k: &mut K, n: i64) {
+    for _ in 0..n {
+        new_ecash_block(&mut k.c);
+        k.vote(Some(A)).unwrap();
+    }
+}
+fn until(k: &K) -> String {
+    k.c.known_status().get("until").and_then(|u| u.as_str()).unwrap_or("").to_string()
+}
+fn restores(k: &K) -> usize {
+    k.c.known.as_ref().unwrap().restores.len()
+}
+
+#[test]
+fn a_fault_while_up_comes_back_by_itself_after_clean_blocks() {
+    let mut k = K::up();
+    k.e().stored = vec![x()];
+    k.record_first();
+    k.vote(Some(A)).unwrap();
+    assert!(!k.up_now());
+    assert_eq!(alarms(&k.c, "puts KNOWN back by itself after 6 clean eCash blocks, once clean (at most 3 times in 144 blocks)"), 1);
+    k.e().stored.clear();
+    k.vote(Some(A)).unwrap();
+    assert!(!k.up_now(), "not at once");
+    let h = k.c.eca.height();
+    assert!(until(&k).contains(&format!("tries to put KNOWN back after 6 clean eCash blocks, at eCash {}", h + RECOVER_BLOCKS)), "{}", until(&k));
+    blocks(&mut k, RECOVER_BLOCKS - 1);
+    assert!(!k.up_now());
+    assert_eq!(k.sets(KNOWN), 0);
+    blocks(&mut k, 1);
+    assert!(k.up_now(), "{}", until(&k));
+    assert_eq!((k.sets(KNOWN), restores(&k)), (1, 1));
+    assert_eq!(k.rec().down, None);
+    assert_eq!(k.c.known_status().get("until"), Some(&Value::Null));
+}
+
+#[test]
+fn doubt_while_waiting_starts_the_count_again() {
+    let mut k = K::up();
+    k.c.in_doubt = Some("the sidechain switched to another branch".into());
+    k.vote(None).unwrap();
+    assert!(!k.up_now());
+    k.c.in_doubt = None;
+    k.vote(Some(A)).unwrap();
+    blocks(&mut k, RECOVER_BLOCKS - 2);
+    k.c.in_doubt = Some("paused".into());
+    new_ecash_block(&mut k.c);
+    k.vote(None).unwrap();
+    assert!(until(&k).contains("a chain is in doubt, so the count starts again"), "{}", until(&k));
+    k.c.in_doubt = None;
+    k.vote(Some(A)).unwrap();
+    blocks(&mut k, RECOVER_BLOCKS - 1);
+    assert!(!k.up_now(), "counted again from the end of the doubt");
+    assert_eq!(k.sets(KNOWN), 0);
+    blocks(&mut k, 1);
+    assert!(k.up_now());
+}
+
+#[test]
+fn the_watchdogs_none_comes_back_by_itself() {
+    let mut k = K::up();
+    down_at(&k.c.dir, "no sign of the checker: the watchdog set NONE");
+    k.e().policy = NONE.into();
+    k.vote(Some(A)).unwrap();
+    assert!(!k.up_now());
+    assert_eq!(alarms(&k.c, "puts KNOWN back by itself"), 1);
+    k.vote(Some(A)).unwrap();
+    blocks(&mut k, RECOVER_BLOCKS);
+    assert!(k.up_now());
+}
+
+#[test]
+fn someone_elses_policy_or_ack_keeps_it_down_until_a_restart() {
+    for how in [ALL, NONE, "ack"] {
+        let mut k = K::up();
+        if how == "ack" {
+            k.e().acks = vec![x()];
+            k.e().props = vec![x()];
+        } else {
+            k.e().policy = how.into();
+        }
+        k.vote(Some(A)).unwrap();
+        assert!(!k.up_now(), "{}", how);
+        assert_eq!(alarms(&k.c, "puts KNOWN back only after a restart, once clean: someone else changed the enforcer's votes"), 1, "{}", how);
+        k.e().props = vec![];
+        blocks(&mut k, 3 * RECOVER_BLOCKS);
+        assert!(!k.up_now(), "{}", how);
+        assert_eq!(k.sets(KNOWN), 0, "{}", how);
+        assert!(until(&k).contains("only at a restart"), "{}: {}", how, until(&k));
+        k.restart();
+        k.vote(Some(A)).unwrap();
+        assert!(k.up_now(), "{}: a restart puts it back once clean", how);
+    }
+}
+
+#[test]
+fn someone_else_changing_its_votes_while_it_waits_makes_it_for_good() {
+    for how in [KNOWN, ALL, "ack"] {
+        let mut k = K::up();
+        k.e().stored = vec![x()];
+        k.vote(Some(A)).unwrap();
+        k.e().stored.clear();
+        k.vote(Some(A)).unwrap();
+        blocks(&mut k, 2);
+        if how == "ack" {
+            k.e().acks = vec![x()];
+        } else {
+            k.e().policy = how.into();
+        }
+        k.vote(Some(A)).unwrap();
+        assert_eq!(alarms(&k.c, "while it was down: KNOWN comes back only at a restart"), 1, "{}", how);
+        assert!(k.e().acks.is_empty() && k.e().policy == NONE, "{}: ack mode undid it", how);
+        blocks(&mut k, 3 * RECOVER_BLOCKS);
+        assert!(!k.up_now(), "{}", how);
+        assert_eq!(k.sets(KNOWN), 0, "{}", how);
+    }
+}
+
+#[test]
+fn after_three_restores_in_a_day_the_next_down_lasts_until_a_restart() {
+    let mut k = K::up();
+    for round in 0..=RESTORE_MAX {
+        k.e().stored = vec![x()];
+        k.vote(Some(A)).unwrap();
+        assert!(!k.up_now(), "round {}", round);
+        k.e().stored.clear();
+        k.vote(Some(A)).unwrap();
+        blocks(&mut k, RECOVER_BLOCKS);
+        assert_eq!(k.up_now(), round < RESTORE_MAX, "round {}: {}", round, until(&k));
+    }
+    assert_eq!(alarms(&k.c, "puts KNOWN back only after a restart, once clean: it went down again after 3 restores within 144 eCash blocks"), 1);
+    assert!(until(&k).contains("only at a restart"), "{}", until(&k));
+    assert_eq!(k.sets(KNOWN), RESTORE_MAX);
+    k.restart();
+    k.vote(Some(A)).unwrap();
+    assert!(k.up_now(), "a restart puts it back once clean");
+}
+
+#[test]
+fn restores_older_than_the_window_drop_out() {
+    let mut k = K::up();
+    for _ in 0..RESTORE_MAX {
+        k.e().stored = vec![x()];
+        k.vote(Some(A)).unwrap();
+        k.e().stored.clear();
+        k.vote(Some(A)).unwrap();
+        blocks(&mut k, RECOVER_BLOCKS);
+        assert!(k.up_now());
+    }
+    blocks(&mut k, RESTORE_WINDOW);
+    assert!(k.up_now(), "up meanwhile");
+    k.e().stored = vec![x()];
+    k.vote(Some(A)).unwrap();
+    assert_eq!(alarms(&k.c, "puts KNOWN back by itself"), RESTORE_MAX + 1, "the old restores no longer count");
+    k.e().stored.clear();
+    k.vote(Some(A)).unwrap();
+    blocks(&mut k, RECOVER_BLOCKS);
+    assert!(k.up_now());
+    assert_eq!(restores(&k), 1);
+}
+
+#[test]
+fn a_restore_whose_check_finds_trouble_waits_the_whole_count_again() {
+    let mut k = K::up();
+    k.e().stored = vec![x()];
+    k.vote(Some(A)).unwrap();
+    k.e().stored.clear();
+    k.vote(Some(A)).unwrap();
+    blocks(&mut k, RECOVER_BLOCKS - 1);
+    // the look after setting KNOWN shows KNOWN backing a stranger's bundle (stored and listed just then, unseen before setting KNOWN)
+    let y = hex(&sha2(b"another stranger"));
+    let yy = y.clone();
+    k.e().hook = Some(Box::new(move |m, _, b, e| {
+        if m == "SetWithdrawalBundlePolicy" && e.policy == KNOWN && !e.stored.contains(&yy) {
+            e.stored.push(yy.clone());
+            e.props.insert(0, yy.clone());
+        }
+        b
+    }));
+    blocks(&mut k, 1);
+    assert!(!k.up_now());
+    assert_eq!(k.sets(KNOWN), 1);
+    assert!(k.rec().bad.contains(&y));
+    k.e().hook = None;
+    k.e().stored.clear();
+    k.e().props.clear();
+    k.vote(Some(A)).unwrap();
+    blocks(&mut k, RECOVER_BLOCKS - 1);
+    assert_eq!(k.sets(KNOWN), 1, "no second try before the count is whole again");
+    blocks(&mut k, 1);
+    assert!(k.up_now(), "{}", until(&k));
+    assert_eq!(restores(&k), 1);
+}
+
+// ---------------------------------------------------------------- lost answers and a record it can't write
+/// down while running, and the count of clean blocks one short
+fn down_one_short(k: &mut K) {
+    k.e().stored = vec![x()];
+    k.vote(Some(A)).unwrap();
+    k.e().stored.clear();
+    k.vote(Some(A)).unwrap();
+    blocks(k, RECOVER_BLOCKS - 1);
+}
+
+#[test]
+fn a_known_whose_answer_was_lost_is_its_own() {
+    let mut k = K::up();
+    down_one_short(&mut k);
+    // the restore's KNOWN is applied, but its answer is lost: the cycle fails
+    k.e().hook = Some(Box::new(|m, req, b, _| {
+        if m == "SetWithdrawalBundlePolicy" && req.get("policy").and_then(|p| p.as_str()) == Some(KNOWN) {
+            Err(CallFailed("deadline exceeded".into()))
+        } else {
+            b
+        }
+    }));
+    new_ecash_block(&mut k.c);
+    assert!(k.vote(Some(A)).is_err());
+    assert_eq!(k.e().policy, KNOWN, "applied");
+    k.e().hook = None;
+    k.vote(Some(A)).unwrap();
+    assert_eq!(alarms(&k.c, "while it was down"), 0, "its own KNOWN is nobody else's");
+    assert_eq!(alarms(&k.c, "someone changed the enforcer's voting policy"), 0);
+    assert_eq!(heard(&k.c, "whose answer was lost, is set back to NONE"), 1);
+    if !k.up_now() {
+        k.vote(Some(A)).unwrap();
+    }
+    assert!(k.up_now(), "{}", until(&k));
+}
+
+#[test]
+fn its_own_ack_whose_answer_was_lost_isnt_a_strangers() {
+    let mut k = K::up();
+    k.e().stored = vec![x()];
+    k.vote(Some(A)).unwrap();
+    k.e().stored.clear();
+    k.e().props = vec![id(A)];
+    // ack mode's ack for the bundle it wants was applied, but its answer was lost, and the abstain that follows (which takes its
+    // acks off) failed too: the enforcer holds the ack, and ack mode's own list doesn't
+    k.e().acks = vec![id(A)];
+    assert!(!k.c.set.as_ref().map(|s| s.contains(&id(A))).unwrap_or(false), "set-up: not in its own list");
+    k.vote(Some(A)).unwrap();
+    assert_eq!(alarms(&k.c, "while it was down"), 0, "the same vote from anyone changes nothing");
+    blocks(&mut k, RECOVER_BLOCKS);
+    assert!(k.up_now(), "{}", until(&k));
+}
+
+#[test]
+fn a_restore_whose_template_call_fails_waits_the_whole_count_again() {
+    let mut k = K::up();
+    down_one_short(&mut k);
+    k.e().hook = Some(Box::new(|m, _, b, e| if m == "getblocktemplate" && e.policy == KNOWN { Err(CallFailed("refused".into())) } else { b }));
+    blocks(&mut k, 1);
+    assert!(!k.up_now());
+    assert_eq!((k.sets(KNOWN), k.e().policy.clone()), (1, NONE.to_string()));
+    for _ in 0..3 {
+        k.vote(Some(A)).unwrap();
+    }
+    assert_eq!(k.sets(KNOWN), 1, "not a KNOWN at every poll");
+    k.e().hook = None;
+    blocks(&mut k, RECOVER_BLOCKS - 1);
+    assert_eq!(k.sets(KNOWN), 1);
+    blocks(&mut k, 1);
+    assert!(k.up_now(), "{}", until(&k));
+    assert_eq!(restores(&k), 1, "only the completed restore counts");
+}
+
+#[test]
+fn a_restore_whose_record_cant_be_written_stays_down() {
+    let mut k = K::up();
+    down_one_short(&mut k);
+    let f = format!("{}/known", k.c.cfg.gdir);
+    std::fs::remove_file(&f).unwrap();
+    std::fs::create_dir_all(format!("{}/in-the-way", f)).unwrap(); // the record's place taken: writing it fails
+    new_ecash_block(&mut k.c);
+    k.vote(Some(A)).unwrap();
+    assert!(!k.up_now());
+    assert_eq!(k.e().policy, NONE, "KNOWN set back");
+    assert!(k.c.known.as_ref().unwrap().rec.down.is_some(), "it still holds down, as the disk says");
+    assert!(until(&k).contains("its record can't be written"), "{}", until(&k));
+    assert!(alarms(&k.c, "its record can't be written") >= 1);
+    std::fs::remove_dir_all(&f).unwrap();
+    k.vote(Some(A)).unwrap();
+    blocks(&mut k, RECOVER_BLOCKS - 1);
+    assert!(!k.up_now(), "the whole count again");
+    blocks(&mut k, 1);
+    assert!(k.up_now(), "{}", until(&k));
+    assert_eq!(k.rec().down, None);
 }

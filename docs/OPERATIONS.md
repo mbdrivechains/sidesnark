@@ -391,7 +391,14 @@ Known mode is for pools that keep the enforcer on its default, `KNOWN`.
   - someone changes the policy;
   - the watchdog clears the votes, for example because the enforcer didn't answer for longer than `watchdog_seconds`.
 
-  Once it goes down while running, it stays down until SideSnark is restarted.
+  After a down while running, it comes back by itself, the way a start does (below), once 6 eCash blocks in a row have passed with
+  no chain in doubt. A chain in doubt starts the count again. It comes back this way at most 3 times within 144 eCash blocks (about
+  a day); the next down lasts until SideSnark is restarted. Two kinds of down always last until a restart, because someone else changed
+  the enforcer's votes and SideSnark can't tell what else they changed:
+  - someone else set the policy, or added an explicit ack for a watched slot, while it was up;
+  - either happened while it was down and waiting to come back.
+
+  The watchdog's `NONE` is not someone else's: SideSnark comes back from it by itself.
 - **Every start begins down.** The first round that finds everything clean puts `KNOWN` back. Clean means:
   - no chain is in doubt;
   - no stranger's bundle is pending or proposed;
@@ -404,7 +411,8 @@ Known mode is for pools that keep the enforcer on its default, `KNOWN`.
   off, because the enforcer can't drop a stored bundle. A bundle leaves the list once eCash pays it, or once it fails.
 - **Seeing it:** status.json's `known` shows `state` (`up` or `down`), `why` it went down, and `until` (what keeps it down). While it
   is down, the log has one line per round: `known mode: down (<why>); KNOWN stays off: <until>`.
-- **To bring `KNOWN` back:** fix what `until` names, then restart SideSnark.
+- **To bring `KNOWN` back:** usually nothing: it comes back by itself once clean, and `until` says when it will try. If `until` says
+  `only at a restart`, find what changed the enforcer's votes (or why it kept going down), fix it, then restart SideSnark.
 
 ### The takeover guard
 
@@ -444,7 +452,7 @@ sidesnark watchdog /etc/sidesnark/settings.json
 **Choosing `watchdog_seconds`.** The slowest part of a round is judging a hard block. That can take up to about `cycle_seconds` + 4
 × `cpu_seconds` + 125 seconds, using the largest `cpu_seconds` of any chain.
 - If `watchdog_seconds` is shorter than that, a slow block can make the watchdog clear the votes while SideSnark is only busy. In
-  known mode, that also takes known mode down until a restart.
+  known mode, that also takes known mode down until it comes back by itself, 6 clean eCash blocks later.
 - SideSnark prints a line at start when this can happen:
   `careful: a slow block can take this checker N s, and the watchdog waits only M s`.
 - A longer wait leaves a dead SideSnark's votes in place for longer. They count only in blocks found in that time.
@@ -598,7 +606,7 @@ Messages are quoted by their first words.
 |---|---|---|
 | `someone changed the enforcer's voting policy to ...: put back` | Something else set the bundle policy (ack mode). | Find what did. Two tools mustn't share these settings. |
 | `someone added a vote for ...: removed` / `someone removed the vote for ...: put back` | Something else changed the acks for a watched slot. In known mode, an added one also takes known mode down. | The same. |
-| `the enforcer didn't answer: ...` | The enforcer is down or restarting. SideSnark tries again at every poll. It writes no heartbeat meanwhile, so after `watchdog_seconds` the watchdog may clear the votes when the enforcer answers again. | Check the enforcer. In known mode, restart SideSnark afterwards. |
+| `the enforcer didn't answer: ...` | The enforcer is down or restarting. SideSnark tries again at every poll. It writes no heartbeat meanwhile, so after `watchdog_seconds` the watchdog may clear the votes when the enforcer answers again. | Check the enforcer. In known mode, it comes back by itself 6 clean eCash blocks after the watchdog's `NONE`. |
 | `someone is paying to extend the sidechain with a block that breaks its rules: ...` | A committed block that the rules program judged invalid. SideSnark ignores it. Blocks built on it count as unmatched, so a run of them pauses the vote. | Tell the sidechain's developers if it keeps happening. |
 | `the sidechain switched to another branch, at height ...` | A sidechain reorganisation. Ack mode votes on. Known mode goes down. | Usually nothing. |
 | `the bundle changed from ... to ...: vote moved` | The checked chain now names another bundle, usually after a reorganisation. | Watch for repeats. |
@@ -620,7 +628,8 @@ Messages are quoted by their first words.
 | `the takeover guard's call to the enforcer failed: ...` / `its takeover guard record can't be read` | The guard couldn't act. It tries again at every poll. | Check the enforcer, and the folder's permissions. |
 | `no sign of the checker: cleared ... votes` (watchdog) | SideSnark was silent for `watchdog_seconds`. | Look at SideSnark's log, and restart it. |
 | `no sign of the checker, and the enforcer acks every proposal (ALL): ... Set to NEW_SLOTS` (watchdog) | The same, and the watchdog took over the takeover guard. | A restarted SideSnark puts `ALL` back once no takeover is pending. |
-| `known mode: ... The enforcer's bundle policy is NONE: ...` | Known mode went down (section 4). | Fix what `until` names, then restart. |
+| `known mode: ... The enforcer's bundle policy is NONE: ...` | Known mode went down (section 4). The alarm ends by saying how it comes back: `by itself after 6 clean eCash blocks`, or `only after a restart`. | If it comes back by itself, nothing, unless it keeps happening. Otherwise fix what `until` names, then restart. |
+| `known mode: someone ... while it was down: KNOWN comes back only at a restart, once clean` | Someone else changed the enforcer's votes while known mode waited to come back. Ack mode undid it. | Find what did. Two tools mustn't share these settings. Then restart. |
 | `known mode: the enforcer's template shows ... where this checker set ...` | The template doesn't show what SideSnark set. | Check that `template_addr` is the server the pool mines from, and that its cache is off or short. |
 | `known mode: can't look at the enforcer's template` / `the enforcer's template doesn't read` | The template server is down, or the address is wrong. | Check `template_addr` and the enforcer's flags. |
 | `the enforcer's next block still doesn't back bundle ..., which this checker judges valid, after N looks` | Known mode acked a valid bundle by ID, or handed it over, and the enforcer's template still doesn't back it. | Check that `template_addr` is the server the pool mines from, and the enforcer's logs. |

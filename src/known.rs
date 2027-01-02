@@ -4,8 +4,10 @@
 //! hands the enforcer only the bundles it judges valid, and checks each cycle, in the enforcer's own block template, that the pool's
 //! next block would back or propose no other bundle for its slot. No call lists what the enforcer stores (enforcer ecash-mainnet-4), and a
 //! stored bundle can't be removed: on any doubt it can only go down, setting the policy to NONE, which is global. It writes its record
-//! first, then runs as ack mode for its slot until a restart puts KNOWN back, once clean. Every start begins down, so a stop or a start
-//! that finds trouble never leaves KNOWN behind.
+//! first, then runs as ack mode for its slot. Every start begins down, so a stop or a start that finds trouble never leaves KNOWN
+//! behind, and puts KNOWN back once clean. A down while running comes back the same way by itself, after RECOVER_BLOCKS clean eCash
+//! blocks and at most RESTORE_MAX times in RESTORE_WINDOW, unless someone else changed the enforcer's votes (its policy or an explicit
+//! ack for a watched slot): that down lasts until a restart, as does one past the cap.
 //!
 //! The template it reads must come from the server the pool mines from (the enforcer's own, `--serve-rpc-addr`): KNOWN steers only
 //! blocks built from that enforcer's templates. A start puts KNOWN back only once the template shows what this checker set while down
@@ -355,8 +357,19 @@ pub struct Known {
     pub rec: Rec,
     /// the enforcer is at KNOWN, set by this checker, and its last check held
     pub up: bool,
-    /// from a start until it first goes down from up: once down, KNOWN comes back only at a restart
+    /// false once it went down for good: someone else changed the enforcer's votes, or it went down past RESTORE_MAX restores. Then
+    /// KNOWN comes back only at a restart
     pub may_restore: bool,
+    /// went down while up for a reason it recovers from (doubt, a template fault, a template it can't read or check, the watchdog's
+    /// NONE): the eCash height then. None while up, when down since the start, or when down for good
+    pub down_at: Option<i64>,
+    /// while down_at: the eCash height from which no chain has been in doubt. KNOWN may come back RECOVER_BLOCKS blocks after it
+    pub clean_since: Option<i64>,
+    /// the eCash heights of its completed restores after a down while running, within the last RESTORE_WINDOW blocks
+    pub restores: Vec<i64>,
+    /// a restore sent KNOWN, and NONE hasn't been confirmed since nor has it gone up: a KNOWN seen now may be its own, applied though
+    /// the answer was lost. It is set back to NONE quietly, not taken for someone else's
+    pub known_sent: bool,
     /// the last check couldn't be made (eCash moved, or acks it removed may not show yet): again at the next poll
     pub recheck: bool,
     /// what the template showed for each slot at the last check, for status.json
@@ -379,6 +392,12 @@ pub const UNCHECKED_MAX: u32 = 20;
 /// looks in a row with the bundle it judges valid pending and not backed: then a bundle it handed over gets its ack by ID too (KNOWN
 /// should have backed it), and at twice this, an ALARM
 pub const UNBACKED_POLLS: u32 = 6;
+/// after a down while running that it recovers from, this many eCash blocks with no chain in doubt before it tries to put KNOWN back,
+/// the way a start does (no doubt, no bundle of the bad list pending or proposed, the template showing what it set while down)
+pub const RECOVER_BLOCKS: i64 = 6;
+/// at most this many such restores within RESTORE_WINDOW eCash blocks (about a day): the next down is for good, until a restart
+pub const RESTORE_MAX: usize = 3;
+pub const RESTORE_WINDOW: i64 = 144;
 
 impl Known {
     /// from the record a stop, a crash or the watchdog left; a start always begins down
@@ -388,7 +407,7 @@ impl Known {
             Ok(None) => (Rec::default(), None),
             Err(e) => (Rec::default(), Some(format!("known mode: its record can't be read ({}): starting from an empty one. A bundle it handed over before may now count as a stranger's, which only keeps KNOWN off", e))),
         };
-        (Known { rec, up: false, may_restore: true, recheck: false, last: Default::default(), until: None, templates, unchecked: 0, stale: Default::default(), unbacked: Default::default() }, said)
+        (Known { rec, up: false, may_restore: true, down_at: None, clean_since: None, restores: vec![], known_sent: false, recheck: false, last: Default::default(), until: None, templates, unchecked: 0, stale: Default::default(), unbacked: Default::default() }, said)
     }
 }
 
@@ -589,12 +608,16 @@ fn all_bad(got: &[(Vec<String>, Seen)], ws: &[Option<String>]) -> Vec<String> {
 }
 
 /// Down: the record first, then NONE (unless someone else already set it), then ack mode for every watched slot. Said loudly.
-fn known_down_all(cs: &mut [Checker], why: &str, bad: Option<String>, set_none: bool) -> Result<(), CallFailed> {
-    known_down_bad(cs, why, bad.into_iter().collect(), set_none)
+/// sticky: someone else changed the enforcer's votes, so it stays down until a restart; otherwise, from up, it comes back by itself
+/// after RECOVER_BLOCKS clean eCash blocks, at most RESTORE_MAX times in RESTORE_WINDOW
+fn known_down_all(cs: &mut [Checker], why: &str, bad: Option<String>, set_none: bool, sticky: bool) -> Result<(), CallFailed> {
+    known_down_bad(cs, why, bad.into_iter().collect(), set_none, sticky)
 }
 
-fn known_down_bad(cs: &mut [Checker], why: &str, bad: Vec<String>, set_none: bool) -> Result<(), CallFailed> {
+fn known_down_bad(cs: &mut [Checker], why: &str, bad: Vec<String>, set_none: bool, sticky: bool) -> Result<(), CallFailed> {
+    let h = cs[0].eca.height();
     let k = kn_mut(cs);
+    let mut capped = false;
     for b in bad {
         if !k.rec.bad.contains(&b) {
             k.rec.bad.push(b);
@@ -602,8 +625,33 @@ fn known_down_bad(cs: &mut [Checker], why: &str, bad: Vec<String>, set_none: boo
     }
     k.rec.down = Some(why.to_string());
     if k.up {
+        k.restores.retain(|x| h - *x < RESTORE_WINDOW);
+        capped = !sticky && k.restores.len() >= RESTORE_MAX;
+        if sticky || capped {
+            k.may_restore = false;
+            k.down_at = None;
+        } else {
+            k.down_at = Some(h);
+        }
+        k.clean_since = None;
+    } else if sticky {
         k.may_restore = false;
+        k.down_at = None;
+    } else if k.down_at.is_some() {
+        // a restore's own check found trouble: wait the whole count again before the next try
+        k.clean_since = None;
     }
+    let back = if !k.may_restore {
+        if capped {
+            format!("puts KNOWN back only after a restart, once clean: it went down again after {} restores within {} eCash blocks", RESTORE_MAX, RESTORE_WINDOW)
+        } else {
+            "puts KNOWN back only after a restart, once clean: someone else changed the enforcer's votes".to_string()
+        }
+    } else if k.down_at.is_some() {
+        format!("puts KNOWN back by itself after {} clean eCash blocks, once clean (at most {} times in {} blocks)", RECOVER_BLOCKS, RESTORE_MAX, RESTORE_WINDOW)
+    } else {
+        "puts KNOWN back once clean".to_string()
+    };
     k.up = false;
     // its own acks go to ack mode, which keeps the one it wants and removes the rest, with no ALARM for its own
     let acked = std::mem::take(&mut k.rec.acked);
@@ -617,7 +665,7 @@ fn known_down_bad(cs: &mut [Checker], why: &str, bad: Vec<String>, set_none: boo
         c.set = Some(acked.iter().filter(|(sl, _)| *sl == c.slot).map(|(_, h)| h.clone()).collect()); // ack mode starts from its own acks
     }
     let whose = if cs.len() == 1 { format!("slot {}'s valid bundles", cs[0].slot) } else { format!("the valid bundles of every chain it watches ({})", slots_or(&slots_of(cs))) };
-    let t = format!("known mode: {}. The enforcer's bundle policy is NONE: {}. This checker backs {} by explicit ack meanwhile, and puts KNOWN back only after a restart, once clean", why, GLOBAL, whose);
+    let t = format!("known mode: {}. The enforcer's bundle policy is NONE: {}. This checker backs {} by explicit ack meanwhile, and {}", why, GLOBAL, whose, back);
     gsay(cs, "ALARM", &t, None);
     Ok(())
 }
@@ -631,12 +679,35 @@ pub fn known_vote_all(cs: &mut [Checker], wants: &[Want]) -> Result<Vec<bool>, C
         lend(cs, i, |c| c.known_prune());
     }
     if !kn(cs).up {
+        // a KNOWN its restore sent, whose answer was lost, may have been applied: set back to NONE as its own, not someone else's
+        if kn(cs).known_sent {
+            let st = cs[0].enf.p("GetBlockProducerState", &obj(vec![]))?;
+            if dget(&st, "withdrawalBundlePolicy")?.and_then(|p| p.as_str()) == Some(KNOWN) {
+                cs[0].act("SetWithdrawalBundlePolicy", &obj(vec![("policy", s(NONE))]), false)?;
+                gsay(cs, "info", "known mode: the KNOWN it set, whose answer was lost, is set back to NONE", None);
+            }
+            kn_mut(cs).known_sent = false;
+        }
+        // waiting to come back by itself: someone else changing the enforcer's votes meanwhile makes the down last until a restart
+        if kn(cs).may_restore && kn(cs).down_at.is_some() {
+            let st = cs[0].enf.p("GetBlockProducerState", &obj(vec![]))?;
+            if let Some(w) = foreign_while_down(cs, &st, wants)? {
+                let k = kn_mut(cs);
+                k.may_restore = false;
+                k.down_at = None;
+                k.clean_since = None;
+                gsay(cs, "ALARM", &format!("known mode: {} while it was down: KNOWN comes back only at a restart, once clean", w), None);
+            }
+        }
         let listed = vote_all(cs, wants, true)?;
-        let r = if kn(cs).may_restore {
-            known_restore_all(cs, wants, &listed)?
-        } else {
-            until_all(cs, "it went down while running: KNOWN comes back only at a restart, once clean");
+        let r = if !kn(cs).may_restore {
+            until_all(cs, "it went down for good while running: KNOWN comes back only at a restart, once clean");
             listed
+        } else if let Some(t) = wait_left(cs) {
+            until_all(cs, &t);
+            listed
+        } else {
+            known_restore_all(cs, wants, &listed)?
         };
         let k = kn(cs);
         if !k.up {
@@ -655,13 +726,15 @@ pub fn known_vote_all(cs: &mut [Checker], wants: &[Want]) -> Result<Vec<bool>, C
             (true, _) => "someone else set the bundle policy to NONE: left as it is".to_string(),
             (false, _) => format!("someone set the bundle policy to {}", pol),
         };
-        known_down_all(cs, &why, None, !none)?;
+        // the watchdog's NONE is recovered from; a policy someone else set is theirs
+        let sticky = !why.starts_with("NONE was set while this checker was up");
+        known_down_all(cs, &why, None, !none, sticky)?;
         return vote_all(cs, wants, true);
     }
     // doubt first: nothing below may fail the cycle with KNOWN on while a chain is in doubt
     if let Some(i) = cs.iter().position(|c| c.in_doubt.is_some()) {
         let why = named(cs, i, &format!("in doubt: {}", cs[i].in_doubt.clone().unwrap_or_default()));
-        known_down_all(cs, &why, None, true)?;
+        known_down_all(cs, &why, None, true, false)?;
         return vote_all(cs, wants, true);
     }
     let ws: Vec<Option<String>> = wants.iter().map(|w| w.0.map(|x| hex(&x))).collect();
@@ -680,7 +753,7 @@ pub fn known_vote_all(cs: &mut [Checker], wants: &[Want]) -> Result<Vec<bool>, C
     }
     if let Some(i) = foreign {
         let why = named(cs, i, "someone else added an explicit ack for a watched slot");
-        known_down_all(cs, &why, None, true)?;
+        known_down_all(cs, &why, None, true, true)?;
         return vote_all(cs, wants, true);
     }
     // its own acks no longer wanted come off before the look; one already gone counts as removed. A removal that fails fails the cycle
@@ -715,18 +788,18 @@ pub fn known_vote_all(cs: &mut [Checker], wants: &[Want]) -> Result<Vec<bool>, C
                 return Ok(vec![false; n]);
             }
             let why = format!("the enforcer's template didn't match its tip at {} looks in a row", UNCHECKED_MAX);
-            known_down_all(cs, &why, None, true)?;
+            known_down_all(cs, &why, None, true, false)?;
             return vote_all(cs, wants, true);
         }
         Ok(Some(Err(e))) => {
-            known_down_all(cs, &format!("the enforcer's template doesn't read ({})", e), None, true)?;
+            known_down_all(cs, &format!("the enforcer's template doesn't read ({})", e), None, true, false)?;
             return vote_all(cs, wants, true);
         }
         // a template server that doesn't answer is no check either: down, as OPERATIONS section 4 says, not a failed cycle that leaves
         // KNOWN on
         Err(e) => {
             let t: String = e.0.chars().take(200).collect();
-            known_down_all(cs, &format!("can't look at the enforcer's template ({})", t), None, true)?;
+            known_down_all(cs, &format!("can't look at the enforcer's template ({})", t), None, true, false)?;
             return vote_all(cs, wants, true);
         }
         Ok(Some(Ok(x))) => {
@@ -757,7 +830,7 @@ pub fn known_vote_all(cs: &mut [Checker], wants: &[Want]) -> Result<Vec<bool>, C
         if let Some((why, _)) = fault(&sn, ws[i].as_deref()) {
             set_last(cs, &got);
             let why = named(cs, i, &why);
-            known_down_bad(cs, &why, all_bad(&got, &ws), true)?;
+            known_down_bad(cs, &why, all_bad(&got, &ws), true, false)?;
             return vote_all(cs, wants, true);
         }
     }
@@ -831,6 +904,43 @@ pub fn known_vote_all(cs: &mut [Checker], wants: &[Want]) -> Result<Vec<bool>, C
     Ok(out)
 }
 
+/// While down after a down it recovers from: what it still waits for, or None once RECOVER_BLOCKS eCash blocks have passed with no
+/// chain in doubt (and at once when down since the start, as before). A chain in doubt starts the count again
+fn wait_left(cs: &mut [Checker]) -> Option<String> {
+    let h = cs[0].eca.height();
+    let doubt = cs.iter().any(|c| c.in_doubt.is_some());
+    let k = kn_mut(cs);
+    let at = k.down_at?;
+    if doubt {
+        k.clean_since = None;
+        return Some(format!("it went down at eCash {}, and puts KNOWN back after {} eCash blocks with no chain in doubt: a chain is in doubt, so the count starts again", at, RECOVER_BLOCKS));
+    }
+    let from = *k.clean_since.get_or_insert(h);
+    if h - from < RECOVER_BLOCKS {
+        return Some(format!("it went down at eCash {}, and tries to put KNOWN back after {} clean eCash blocks, at eCash {}", at, RECOVER_BLOCKS, from + RECOVER_BLOCKS));
+    }
+    None
+}
+
+/// While waiting to come back by itself: a bundle policy other than NONE, or an explicit ack for a watched slot that isn't its own, is
+/// someone else changing the enforcer's votes. An ack for the bundle it wants for that slot isn't: the same vote from anyone changes
+/// nothing, and its own may be there though the answer was lost. -> what they did
+fn foreign_while_down(cs: &[Checker], st: &Value, wants: &[Want]) -> Result<Option<String>, CallFailed> {
+    let pol = dget(st, "withdrawalBundlePolicy")?.and_then(|p| p.as_str()).unwrap_or("").to_string();
+    if pol != NONE {
+        return Ok(Some(format!("someone set the bundle policy to {}", pol)));
+    }
+    for (i, _, h) in acks_of(cs, st)? {
+        if wants.get(i).and_then(|w| w.0).map(|x| hex(&x)).as_ref() == Some(&h) {
+            continue;
+        }
+        if !cs[i].set.as_ref().map(|s| s.contains(&h)).unwrap_or(false) {
+            return Ok(Some(named(cs, i, "someone else added an explicit ack for a watched slot")));
+        }
+    }
+    Ok(None)
+}
+
 /// Down, at the start of a run: put KNOWN back at the first cycle that finds every chain clean. Clean: no doubt in judging; no bundle of
 /// the bad list pending or proposed; the template shows what this checker set while down. Then it removes its own acks, sets KNOWN and
 /// checks a template at once; a check that fails goes down again. -> as vote_all()
@@ -865,7 +975,16 @@ fn known_restore_all(cs: &mut [Checker], wants: &[Want], listed: &[bool]) -> Res
         }
         Some(Ok(x)) => x,
     };
-    let held: Vec<String> = kn(cs).rec.bad.iter().filter(|b| got.iter().any(|(pending, sn)| pending.contains(b) || sn.proposes.contains(b))).cloned().collect();
+    // the bad list, and any bundle it handed over that it no longer judges valid (the sidechain switched branch, say): the enforcer
+    // holds that one too, and KNOWN would back it once it is pending. KNOWN stays off while any of them is pending or proposed
+    let ws0: Vec<Option<String>> = wants.iter().map(|w| w.0.map(|x| hex(&x))).collect();
+    let mut held: Vec<String> = kn(cs).rec.bad.iter().filter(|b| got.iter().any(|(pending, sn)| pending.contains(b) || sn.proposes.contains(b))).cloned().collect();
+    for h in &kn(cs).rec.handed {
+        let there = got.iter().enumerate().any(|(i, (pending, sn))| (pending.contains(h) || sn.proposes.contains(h)) && ws0[i].as_ref() != Some(h));
+        if there && !held.contains(h) {
+            held.push(h.clone());
+        }
+    }
     if !held.is_empty() {
         let list = held.iter().map(|b| shown(b)).collect::<Vec<_>>().join(", ");
         let t = format!("known mode: KNOWN stays off while bundles it didn't judge valid are pending or proposed: {}", list);
@@ -904,6 +1023,7 @@ fn known_restore_all(cs: &mut [Checker], wants: &[Want], listed: &[bool]) -> Res
         k.unbacked.clear();
     }
     // adds: a KNOWN whose answer is lost may still be applied after a stop's clearing, so it counts as unsure (main.rs clear_late)
+    kn_mut(cs).known_sent = true;
     cs[0].act("SetWithdrawalBundlePolicy", &obj(vec![("policy", s(KNOWN))]), true)?;
     let ws: Vec<Option<String>> = wants.iter().map(|w| w.0.map(|x| hex(&x))).collect();
     let checked = match look_all(cs[0].enf.as_ref(), kn(cs).templates.as_ref(), &slots) {
@@ -918,21 +1038,39 @@ fn known_restore_all(cs: &mut [Checker], wants: &[Want], listed: &[bool]) -> Res
                 if let Some((why, _)) = fault(&got[i].1, ws[i].as_deref()) {
                     set_last(cs, &got);
                     let why = named(cs, i, &why);
-                    known_down_bad(cs, &why, all_bad(&got, &ws), true)?;
+                    known_down_bad(cs, &why, all_bad(&got, &ws), true, false)?;
+                    kn_mut(cs).known_sent = false;
                     until_all(cs, &format!("the check after setting KNOWN found trouble: {}", why));
                     return vote_all(cs, wants, false);
                 }
             }
             let out: Vec<bool> = (0..n).map(|i| ws[i].as_ref().map(|w| got[i].0.contains(w)).unwrap_or(false) && got[i].1.backs == ws[i]).collect();
             set_last(cs, &got);
+            // the record says up before it counts as up: a disk that still says down would make a later NONE from someone else
+            // read as the watchdog's. If it can't be written (its ALARM says why), back to NONE, and again after the whole count
+            let prev = kn_mut(cs).rec.down.take();
+            if !cs[0].known_keep() {
+                kn_mut(cs).rec.down = prev;
+                cs[0].act("SetWithdrawalBundlePolicy", &obj(vec![("policy", s(NONE))]), false)?;
+                let k = kn_mut(cs);
+                k.known_sent = false;
+                k.clean_since = None;
+                until_all(cs, "its record can't be written: KNOWN stays off");
+                return vote_all(cs, wants, false);
+            }
+            let h = cs[0].eca.height();
             let k = kn_mut(cs);
+            // a completed restore after a down while running counts toward the cap; the start's own doesn't
+            if k.down_at.take().is_some() {
+                k.restores.push(h);
+            }
+            k.clean_since = None;
+            k.known_sent = false;
             k.up = true;
             k.until = None;
-            k.rec.down = None;
             // the check right after setting KNOWN may have read a cached template from before it: look again at the next poll
             k.recheck = true;
             k.unchecked = 0;
-            cs[0].known_keep();
             let t = if n == 1 {
                 format!("known mode: the enforcer's bundle policy is KNOWN again, and its next block backs or proposes nothing for slot {} but the bundle this checker judges valid", cs[0].slot)
             } else {
@@ -944,7 +1082,15 @@ fn known_restore_all(cs: &mut [Checker], wants: &[Want], listed: &[bool]) -> Res
         Err(e) => {
             // unchecked: back to NONE at once, and try again later (eCash moved while it read, or a call failed)
             cs[0].act("SetWithdrawalBundlePolicy", &obj(vec![("policy", s(NONE))]), false)?;
-            kn_mut(cs).recheck = true;
+            {
+                let k = kn_mut(cs);
+                k.known_sent = false;
+                k.recheck = true;
+                // a call that failed, in a restore after a down while running: the whole count again, not a KNOWN at every poll
+                if !e.is_empty() && k.down_at.is_some() {
+                    k.clean_since = None;
+                }
+            }
             until_all(cs, &if e.is_empty() { "eCash moved while it checked the template after setting KNOWN: again at once".to_string() } else { format!("it couldn't check the template after setting KNOWN ({})", e) });
             if !e.is_empty() {
                 gsay(cs, "ALARM", &format!("known mode: KNOWN set back to NONE: it couldn't check the template ({})", e), None);
