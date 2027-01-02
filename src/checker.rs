@@ -93,6 +93,8 @@ impl PartialEq for Block {
 }
 
 pub const PARENT: &str = "its parent isn't a checked block";
+/// a source that sent no block: never the reason kept for a block while a source that did send it said something else (keep_why)
+pub const UNPUBLISHED: &str = "nobody published the block";
 /// failed cycles in a row after which a stage that works no longer beats: only a cycle that runs to its end does
 pub const FAILED_BEATS: u32 = 3;
 // the takeover guard
@@ -338,6 +340,7 @@ pub struct Checker {
     pub guard_trouble: Option<String>,      // why the takeover guard's last call failed, until one works again
     pub known: Option<crate::known::Known>, // known mode's state (known.rs), None in ack mode
     pub in_doubt: Option<String>,           // why deciding was in doubt this cycle: known mode goes down on it
+    pub ovr: Option<String>,                // what the operator's override does to this chain now (overrides.rs), for the log and status
     /// the bundles the checked tip names (hex, raw order, as the enforcer's calls show them), and whether that tip is the latest
     /// committed block: both set by decide(). note_unnamed says a listed bundle the chain doesn't name only then, so a catch-up never
     /// calls the chain's own bundle a stranger's
@@ -542,6 +545,7 @@ impl Checker {
             guard_trouble: None,
             known: None,
             in_doubt: None,
+            ovr: None,
             named: vec![],
             current: false,
             unnamed: vec![],
@@ -1270,7 +1274,7 @@ impl Checker {
             let (t, ran) = (self.now(), self.ran);
             if t < due || t >= self.end || self.slow.get(&src).copied().unwrap_or(0.0) >= self.share {
                 if let Some(s) = said {
-                    why = s;
+                    keep_why(&mut why, s);
                 }
                 continue;
             }
@@ -1285,11 +1289,12 @@ impl Checker {
                 self.again.retain(|k, x| k.0 != m && x.2.as_deref() != Some(PARENT));
                 return Ok(true);
             }
-            why = w.unwrap_or_default();
+            let w = w.unwrap_or_default();
             let cap = if self.ran > ran { 3600.0 } else { 600.0 };
             let wait = (2.0 * wait).max(self.retry).min(cap);
             let at = self.now() + wait;
-            self.again.insert(key, (at, wait, Some(why.clone())));
+            self.again.insert(key, (at, wait, Some(w.clone())));
+            keep_why(&mut why, w);
         }
         self.why.insert(m.to_string(), why);
         Ok(false)
@@ -1307,7 +1312,7 @@ impl Checker {
         };
         let (blk, hl) = match blk.and_then(|b| self.f.header_len(&b).map(|n| (b, n))) {
             Some(x) => x,
-            _ => return Ok((false, Some("nobody published the block".into()))),
+            _ => return Ok((false, Some(UNPUBLISHED.into()))),
         };
         let h = blk[..hl].to_vec();
         let bh = self.f.block_hash(&h);
@@ -1695,12 +1700,13 @@ impl Checker {
             if self.due(&m) <= now && now < self.end {
                 self.try_block(&m)?;
             } else {
-                let w = self
-                    .cfg
-                    .sources
-                    .iter()
-                    .find_map(|s| self.again.get(&(m.clone(), s.clone())).map(|x| x.2.clone().unwrap_or_default()))
-                    .unwrap_or_else(|| "not reached yet".into());
+                // each mirror's own reason, kept by try_block's rule: an empty mirror's never hides the reason from one that sent the block
+                let mut w = "not reached yet".to_string();
+                for s in &self.cfg.sources {
+                    if let Some(said) = self.again.get(&(m.clone(), s.clone())).and_then(|x| x.2.clone()) {
+                        keep_why(&mut w, said);
+                    }
+                }
                 self.why.insert(m.clone(), w);
             }
         }
@@ -2388,6 +2394,10 @@ impl Checker {
             self.beat()?;
         }
         let (want, tx, why) = self.decide_stage()?;
+        // the operator's override last: the miner has the last word (overrides.rs)
+        let o = crate::overrides::read(&self.cfg.gdir);
+        crate::overrides::strays(self, &o, &[self.slot]);
+        let (want, tx, why) = crate::overrides::apply(self, &o, want, tx, why);
         let voting = if self.known.is_some() { self.known_vote(want, tx.as_deref())? } else { self.vote(want, tx.as_deref())? };
         let known = self.known_status();
         let st = self.status(want, &why, voting, takeovers.as_deref(), &guard, known, t);
@@ -2487,6 +2497,7 @@ impl Checker {
             ("backing", want.map(|x| s(&disp(&x))).unwrap_or(Value::Null)),
             ("voting", Value::Bool(voting)),
             ("why", s(why)),
+            ("override", self.ovr.as_ref().map(|x| s(x)).unwrap_or(Value::Null)),
             ("unnamed", Value::Arr(self.unnamed.iter().map(|x| s(x)).collect())),
             ("ran", int(self.ran as i64)),
             ("blocks", int(self.blocks.len() as i64 - 1)),
@@ -2530,6 +2541,14 @@ impl Checker {
         std::fs::write(&tmp, format!("{}", wall()))
             .and_then(|_| std::fs::rename(&tmp, format!("{}/heartbeat", self.cfg.gdir)))
             .map_err(|e| Fail::Crash(format!("can't write its heartbeat: {}", e)))
+    }
+}
+
+/// the reason kept for a block that isn't settled: the next source's, except that a source that sent no block (UNPUBLISHED) never
+/// replaces what a source that did send it said. Else an empty mirror asked last would hide the rules program's own answer.
+fn keep_why(why: &mut String, next: String) {
+    if next != UNPUBLISHED || why == UNPUBLISHED || why == "not reached yet" {
+        *why = next;
     }
 }
 

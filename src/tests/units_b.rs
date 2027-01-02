@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::mmr::Mmr;
-use crate::checker::PARENT;
+use crate::checker::{PARENT, UNPUBLISHED};
 use crate::util::disp;
 
 fn fetch_from(w: &World) -> crate::checker::Fetch {
@@ -340,6 +340,51 @@ mod judging_a_block {
             j.c.cfg.sources.push("sim2".into());
             assert!(j.c.try_block(&m).ok().unwrap(), "another source is asked at once");
             assert!(j.c.again.is_empty());
+        }
+    }
+    /// one mirror sends the block and the rules program can't tell; two mirrors never had it (s4's stand-in E, 1-02). The reason kept is
+    /// the program's answer, in whatever order the mirrors are asked, whether each is asked or waiting its turn. Each mirror's own reason
+    /// stays its own, and with nobody sending the block the reason is that nobody published it. A cycle that finds the block not due yet
+    /// shows the same
+    #[test]
+    fn empty_mirrors_keep_the_programs_answer() {
+        for order in [["sim", "e1", "e2"], ["e1", "sim", "e2"], ["e1", "e2", "sim"]] {
+            let mut j = J::new();
+            let (t, m) = j.fresh();
+            j.w.set_lie(t, lie("CANTTELL", "the program's own answer"));
+            j.c.cfg.sources = order.iter().map(|x| x.to_string()).collect();
+            let s = j.w.s.clone();
+            j.c.fetch_fn = Some(Box::new(move |src: &str, n: &str, _cap: usize| if src == "sim" { s.borrow().files.get(n).cloned() } else { None }));
+            j.c.end = f64::INFINITY;
+            let mut asked = 0;
+            for round in 0..12 {
+                if round % 4 == 3 {
+                    j.c.again.retain(|k, _| k.1 == "sim"); // the empty mirrors are asked while the one that sent it waits
+                }
+                let n = j.w.runs();
+                j.c.try_block(&m).ok().unwrap();
+                asked += j.w.runs() - n;
+                let why = &j.c.why[&m];
+                assert!(why.contains("CANTTELL") && why.contains("the program's own answer"), "{:?}, round {}: {}", order, round, why);
+                j.w.tick(1.0);
+            }
+            assert!(asked >= 3, "the program ran more than once: {}", asked);
+            for e in ["e1", "e2"] {
+                assert_eq!(j.c.again[&(m.clone(), e.to_string())].2.as_deref(), Some(UNPUBLISHED), "{:?}", order);
+            }
+            assert!(j.c.again[&(m.clone(), "sim".to_string())].2.as_deref().unwrap().contains("CANTTELL"));
+            // not due yet: a cycle shows what the mirrors said without asking them, by the same rule, wherever the one that sent it is listed
+            j.c.try_block(&m).ok().unwrap();
+            assert!(j.c.due(&m) > j.w.clock(), "{:?}", order);
+            let n = j.w.runs();
+            j.c.follow(None).ok().unwrap();
+            assert_eq!(j.w.runs(), n, "{:?}: nobody was asked", order);
+            let why = &j.c.why[&m];
+            assert!(why.contains("CANTTELL") && why.contains("the program's own answer"), "{:?}, not due: {}", order, why);
+            j.w.take_file(&format!("{}.blk", m));
+            j.c.again.clear();
+            j.c.try_block(&m).ok().unwrap();
+            assert_eq!(j.c.why[&m], UNPUBLISHED, "{:?}", order);
         }
     }
     /// the parent comes late: its child is judged right after it, not when its own waiting time is over

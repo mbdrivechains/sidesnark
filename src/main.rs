@@ -27,6 +27,7 @@ mod http;
 mod json;
 mod known;
 mod mmr;
+mod overrides;
 mod proofs;
 mod rules;
 mod sandbox;

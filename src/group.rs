@@ -13,6 +13,7 @@
 use crate::checker::{Checker, Fail};
 use crate::json::{self, float, int, obj, s, Value};
 use crate::known::{known_status_all, known_vote_all, vote_all, Want};
+use crate::overrides;
 use crate::util::{monotonic, round3};
 
 pub struct Group {
@@ -142,6 +143,17 @@ impl Group {
             let (w, tx, why) = self.cs[i].decide_stage()?;
             wants.push((w, tx));
             whys.push(why);
+        }
+        // the operator's override last: the miner has the last word (overrides.rs). One read for every chain
+        let o = overrides::read(&self.cs[0].cfg.gdir);
+        let slots: Vec<i64> = self.cs.iter().map(|c| c.slot).collect();
+        overrides::strays(&mut self.cs[0], &o, &slots);
+        for i in 0..n {
+            let (w, tx) = std::mem::take(&mut wants[i]);
+            let why = std::mem::take(&mut whys[i]);
+            let (w, tx, why) = overrides::apply(&mut self.cs[i], &o, w, tx, why);
+            wants[i] = (w, tx);
+            whys[i] = why;
         }
         let voting = if self.cs[0].known.is_some() { known_vote_all(&mut self.cs, &wants)? } else { vote_all(&mut self.cs, &wants, true)? };
         let known = known_status_all(&self.cs);

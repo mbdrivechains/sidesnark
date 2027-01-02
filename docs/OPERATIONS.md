@@ -8,7 +8,8 @@ This guide is for a pool or miner that runs SideSnark beside its own BIP300/301 
 - what to watch;
 - upgrades;
 - sources;
-- what to do when SideSnark pauses.
+- what to do when SideSnark pauses;
+- your own say over its votes (the override).
 
 How SideSnark decides is in [DESIGN.md](DESIGN.md).
 
@@ -22,6 +23,7 @@ How SideSnark decides is in [DESIGN.md](DESIGN.md).
 8. [Sources](#8-sources)
 9. [When it pauses](#9-when-it-pauses)
 10. [Stopping for good](#10-stopping-for-good)
+11. [Your own say: the override](#11-your-own-say-the-override)
 
 ## 1. What you need
 
@@ -338,7 +340,7 @@ The policy has no slot, so both modes also affect sidechains that SideSnark does
 
 - At start, SideSnark sets the policy to `NONE` and clears the old acks for its slots. It says what the policy was before.
 - Each round, for each chain, it acks the bundle it judges valid, by ID, once eCash lists that bundle. It removes any other ack for its
-  slots, including acks set by hand.
+  slots, including acks set by hand. To hold a chain or overrule SideSnark on one bundle, use the override file (section 11).
 - With `propose` (FreeBank's kind only), it hands that bundle to the enforcer if eCash hasn't listed it yet, and the enforcer
   proposes it. That happens at most once per `propose_every` blocks, and never again once eCash lists the bundle.
 - Thunder's own nodes propose Thunder's bundles. SideSnark only acks them.
@@ -571,6 +573,7 @@ SideSnark writes `status.json` at the end of each round. In the one-chain shape,
 | `backing` | The bundle ID it backs, or `null`. |
 | `voting` | `true` when that bundle is listed on eCash and the enforcer is set to back it. While known mode is up, the template must show it backed too. |
 | `why` | One line: why it backs what it backs, or why not (section 9). |
+| `override` | What your override does to this chain now (section 11), or `null`. |
 | `ran`, `blocks`, `bad` | Rules-program runs since the start; checked blocks it holds; blocks judged to break the rules. |
 | `waiting` | For each eCash block whose sidechain block isn't checked yet: why not (for example `nobody published the block`). |
 | `unnamed` | Bundles eCash lists for the slot that no block of the checked chain names (filled only when the checked chain is up to date). They get no vote (section 6, "The alarms"). |
@@ -606,6 +609,9 @@ Messages are quoted by their first words.
 |---|---|---|
 | `someone changed the enforcer's voting policy to ...: put back` | Something else set the bundle policy (ack mode). | Find what did. Two tools mustn't share these settings. |
 | `someone added a vote for ...: removed` / `someone removed the vote for ...: put back` | Something else changed the acks for a watched slot. In known mode, an added one also takes known mode down. | The same. |
+| `the operator's override: ...` | Your override file (section 11) now changes this chain's vote, or changed what it does. An `info` line says when it is gone. | Nothing, if it is yours. If it isn't, find out who can write SideSnark's folder. |
+| `the operator's override: the override file can't be used (...): every chain abstains until it is fixed or removed` | The file is refused whole: the reason is in brackets. | Fix the file, or remove it. |
+| `the operator's override names slot N, which this checker doesn't watch: ignored` | An entry for a slot not in the settings. | Fix the slot number. |
 | `the enforcer didn't answer: ...` | The enforcer is down or restarting. SideSnark tries again at every poll. It writes no heartbeat meanwhile, so after `watchdog_seconds` the watchdog may clear the votes when the enforcer answers again. | Check the enforcer. In known mode, it comes back by itself 6 clean eCash blocks after the watchdog's `NONE`. |
 | `someone is paying to extend the sidechain with a block that breaks its rules: ...` | A committed block that the rules program judged invalid. SideSnark ignores it. Blocks built on it count as unmatched, so a run of them pauses the vote. | Tell the sidechain's developers if it keeps happening. |
 | `the sidechain switched to another branch, at height ...` | A sidechain reorganisation. Ack mode votes on. Known mode goes down. | Usually nothing. |
@@ -650,6 +656,7 @@ In `dir`, SideSnark's own folder:
 | `alarms.log` | SideSnark's ALARM lines, added at the end. The watchdog's lines go to its own log, apart from its one about the takeover guard. |
 | `guard` | The takeover guard's record. It exists only while the guard holds `NEW_SLOTS`, and holds the pool's own proposal setting (`pool`) and the takeovers it acked by name (`added`). |
 | `known` | Known mode's record: why it is down (`down`), strangers' bundles (`bad`), the bundles it handed over (`handed`), and its own acks by ID while up (`acked`). |
+| `override.json` | Not written by SideSnark: your own say over its votes (section 11). |
 | `poke` | Not written by SideSnark. Create it (`touch <dir>/poke`) to make SideSnark try every source again now. SideSnark deletes it. |
 
 In each chain's folder (the same folder, in the one-chain shape):
@@ -800,3 +807,52 @@ If SideSnark stopped instead (exit code 3), its last line says why, and the vote
      `{"sidechainNumber": N, "descriptionSha256dHash": {"hex": "..."}, "ack": false}`.
 4. Check the result with `GetBlockProducerState` (send `{}`). It shows both policies and every explicit ack.
 5. You can then delete SideSnark's folder.
+
+## 11. Your own say: the override
+
+SideSnark backs what each sidechain's own rules say, and holds back by itself when it isn't sure. You keep the last word. The
+override file lets you hold a chain, refuse a bundle, or back one that SideSnark doesn't, for example to follow a community vote. You
+don't have to stop SideSnark or turn the chain off.
+
+- **Where:** `<dir>/override.json`, in SideSnark's own folder (the program's folder with several chains). There is no file by default.
+- **When:** SideSnark reads it afresh every round. A change needs no restart, and nor does removing it.
+- **What:** one entry per slot, each with exactly one of `hold`, `back` or `never`, and a reason in `why`:
+
+  ```json
+  {
+    "130": { "hold": true, "why": "waiting for the community vote" },
+    "2":   { "back": "<bundle id>", "why": "the community vote of 5 January" },
+    "98":  { "never": ["<bundle id>"], "why": "this bundle pays the wrong people" }
+  }
+  ```
+
+  | Entry | What SideSnark does for that slot |
+  |---|---|
+  | `"hold": true` | Backs nothing. |
+  | `"back": "<id>"` | Backs that bundle instead of its own choice, by ID, once eCash lists it. It never proposes it. |
+  | `"never": ["<id>", ...]` | Never backs those bundles. If its own choice is one of them, it backs nothing; otherwise it backs its choice. |
+
+  Write bundle IDs as SideSnark shows them: in its log, and as `backing` in status.json. The reason (at most 200 characters) goes into
+  the log and status.json.
+- **Strict:** if anything in the file is wrong, SideSnark refuses the whole file, and every chain abstains until you fix or remove it.
+  That covers a file that doesn't parse, an unknown key, a slot or an ID that isn't valid, or a missing reason. It also covers a link
+  or anything but a plain file, a file over 64 KiB, a file that others can write (`chmod go-w`), a folder that others can write, and
+  a file that belongs to anyone but the folder's owner or root. A typo must never quietly do nothing, or something else.
+- **Loud:** each change in what the override does raises an ALARM (`the operator's override: ...`). status.json's `override` shows it
+  every round, and `why` says what SideSnark itself would have backed. An `info` line says when the override is gone.
+- **Known mode:** while any entry (or a refused file) covers a watched chain, known mode goes down and SideSnark votes as in ack mode.
+  That holds for every entry, even a `never` that changes nothing this round, so remove entries once they are settled. Known mode
+  comes back by itself 6 clean eCash blocks after the override is gone, within the usual limit of 3 restores in 144 blocks
+  (section 4).
+- **Votes by hand still come off:** SideSnark still removes acks for its slots that it didn't set. The file is the way to overrule
+  it. Acks for slots it doesn't watch are yours, as before.
+- **Who can write it:** whoever can write SideSnark's folder can steer its votes. That's a narrower group than whoever can reach your
+  enforcer's port today. Keep the folder writable only by its owner (SideSnark's user). Write the file as that user or root, under
+  another name first and then moved into place, so that a round never reads half a file:
+
+  ```
+  sudo -u sidesnark tee <dir>/override.json.new < my-override.json > /dev/null
+  sudo -u sidesnark mv <dir>/override.json.new <dir>/override.json
+  ```
+
+  To end the override, remove the file: `sudo -u sidesnark rm <dir>/override.json`.

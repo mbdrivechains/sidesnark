@@ -1268,3 +1268,43 @@ fn a_restore_whose_record_cant_be_written_stays_down() {
     assert!(k.up_now(), "{}", until(&k));
     assert_eq!(k.rec().down, None);
 }
+
+/// one round as cycle() runs it: the operator's override applied to what the check decided, then known mode's vote
+fn with_override(k: &mut K) {
+    let o = crate::overrides::read(&k.c.cfg.gdir);
+    k.c.in_doubt = None;
+    let (w, t, _) = crate::overrides::apply(&mut k.c, &o, Some(sha2(A)), Some(A.to_vec()), String::new());
+    k.c.known_vote(w, t.as_deref()).unwrap();
+}
+
+#[test]
+fn the_operators_override_takes_it_down_until_it_is_gone_and_blocks_are_clean() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut k = K::up();
+    std::fs::set_permissions(&k.c.cfg.gdir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let p = format!("{}/{}", k.c.cfg.gdir, crate::overrides::FILE);
+    std::fs::write(&p, r#"{"130": {"never": ["00000000000000000000000000000000000000000000000000000000000000aa"], "why": "the vote"}}"#).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+    k.record_first();
+    with_override(&mut k);
+    assert!(!k.up_now(), "any entry for the chain, even one that changes nothing now");
+    assert_eq!(k.e().policy, NONE);
+    assert!(k.rec().down.unwrap().contains("in doubt: the operator's override covers this chain"));
+    assert_eq!(alarms(&k.c, "puts KNOWN back by itself"), 1, "not sticky: {:?}", k.c.heard);
+    for _ in 0..3 * RECOVER_BLOCKS {
+        new_ecash_block(&mut k.c);
+        with_override(&mut k);
+    }
+    assert!(!k.up_now(), "down while the override is there");
+    assert_eq!(k.sets(KNOWN), 0);
+    std::fs::remove_file(&p).unwrap();
+    with_override(&mut k);
+    for _ in 0..RECOVER_BLOCKS - 1 {
+        new_ecash_block(&mut k.c);
+        with_override(&mut k);
+    }
+    assert!(!k.up_now(), "the count starts once it is gone");
+    new_ecash_block(&mut k.c);
+    with_override(&mut k);
+    assert!(k.up_now(), "{:?}", until(&k));
+}

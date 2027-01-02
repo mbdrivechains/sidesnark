@@ -9,6 +9,10 @@ bundle against the sidechain's rules.
 
 SideSnark lets a miner check, without running the sidechain's node, and vote only for what a valid chain commits to.
 
+The miner keeps the last word. SideSnark backs what each sidechain's own rules say and holds back by itself when it isn't sure,
+and the miner can hold a chain or overrule it on any bundle, for example after a community vote
+([OPERATIONS.md section 11](OPERATIONS.md#11-your-own-say-the-override)).
+
 ## The parts
 
 - **The enforcer** (the miner's own): follows eCash's BIP300/301 data and builds the miner's votes. SideSnark reads eCash through
