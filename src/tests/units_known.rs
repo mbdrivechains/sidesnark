@@ -184,13 +184,16 @@ fn the_one_rule() {
 fn its_record() {
     let d = tmpdir();
     assert_eq!(read_rec(&d), Ok(None));
-    let r = Rec { down: Some("why".into()), bad: vec![x()], handed: vec!["01".repeat(32), "02".repeat(32)] };
+    let r = Rec { down: Some("why".into()), bad: vec![x()], handed: vec!["01".repeat(32), "02".repeat(32)], acked: vec![(130, "03".repeat(32)), (2, "04".repeat(32))] };
     write_rec(&d, &r).unwrap();
     assert_eq!(read_rec(&d), Ok(Some(r)));
     let up = Rec { down: None, ..Rec::default() };
     write_rec(&d, &up).unwrap();
     assert_eq!(read_rec(&d), Ok(Some(up)));
-    for bad in [r#"{"down": null, "bad": []}"#, r#"{"down": 1, "bad": [], "handed": []}"#, r#"{"down": null, "bad": ["XX"], "handed": []}"#, r#"{"down": null, "bad": [], "handed": [], "more": 1}"#, "nonsense"] {
+    // a record from before own acks reads, with none
+    std::fs::write(format!("{}/known", d), r#"{"down": null, "bad": [], "handed": []}"#).unwrap();
+    assert_eq!(read_rec(&d), Ok(Some(Rec::default())));
+    for bad in [r#"{"down": null, "bad": []}"#, r#"{"down": 1, "bad": [], "handed": []}"#, r#"{"down": null, "bad": ["XX"], "handed": []}"#, r#"{"down": null, "bad": [], "handed": [], "more": 1}"#, r#"{"down": null, "bad": [], "handed": [], "acked": [[130]]}"#, r#"{"down": null, "bad": [], "handed": [], "acked": [[300, "0303030303030303030303030303030303030303030303030303030303030303"]]}"#, r#"{"down": null, "bad": [], "handed": [], "acked": [[2, "0303030303030303030303030303030303030303030303030303030303030303"], [2, "0404040404040404040404040404040404040404040404040404040404040404"]]}"#, "nonsense"] {
         std::fs::write(format!("{}/known", d), bad).unwrap();
         assert!(read_rec(&d).is_err(), "{}", bad);
     }
@@ -308,16 +311,16 @@ fn a_policy_it_didnt_set() {
 }
 
 #[test]
-fn a_strangers_ack_is_removed_and_checked_again() {
+fn a_strangers_ack_is_removed_and_takes_known_mode_down() {
+    // a stranger re-adding an ack every round must not keep KNOWN up unchecked
     let mut k = K::up();
     k.e().acks = vec![x()];
     k.e().props = vec![x()];
     k.vote(Some(A)).unwrap();
     assert!(k.e().acks.is_empty());
     assert_eq!(alarms(&k.c, "someone added a vote"), 1);
-    assert!(k.up_now() && k.c.known_recheck(), "a cached template may still show the ack: looked at again at the next poll");
-    k.vote(Some(A)).unwrap();
-    assert!(k.up_now() && !k.c.known_recheck());
+    assert!(!k.up_now(), "a stranger's ack is a doubt: down");
+    assert_eq!(k.e().policy, NONE);
 }
 
 #[test]
@@ -366,12 +369,15 @@ fn a_template_that_doesnt_read_sends_it_down() {
 }
 
 #[test]
-fn a_template_server_that_doesnt_answer_is_a_failed_call() {
+fn a_template_server_that_doesnt_answer_takes_it_down() {
+    // while up, a template server that doesn't answer is no check: down at once (NONE), as the restore path treats it, not a failed
+    // cycle that leaves KNOWN on until the watchdog
     let mut k = K::up();
     k.e().hook = Some(Box::new(|m, _, b, _| if m == "getblocktemplate" { Err(CallFailed("refused".into())) } else { b }));
-    assert!(k.vote(Some(A)).is_err(), "no heartbeat until it can check: the watchdog goes down if it lasts");
-    assert!(k.up_now());
-    assert_eq!(k.sets(NONE), 0);
+    k.vote(Some(A)).unwrap();
+    assert!(!k.up_now());
+    assert_eq!(k.sets(NONE), 1);
+    assert!(k.rec().down.unwrap().contains("can't look at the enforcer's template"));
 }
 
 #[test]
@@ -449,7 +455,10 @@ fn no_record_no_hand_over() {
     for up in [true, false] {
         let mut k = if up { K::up() } else { K::new() };
         k.e().policy = if up { KNOWN.into() } else { NONE.into() };
-        std::fs::create_dir_all(format!("{}/known.tmp{}", k.c.dir, std::process::id())).unwrap();
+        // a folder where the record goes: every write of it fails (its temporary files have names of their own)
+        let f = format!("{}/known", k.c.dir);
+        let _ = std::fs::remove_file(&f);
+        std::fs::create_dir_all(&f).unwrap();
         k.vote(Some(A)).unwrap();
         assert!(k.e().proposed.is_empty(), "up {}", up);
         assert!(alarms(&k.c, "record can't be written") >= 1);
@@ -485,7 +494,8 @@ fn says_where_it_stands() {
     let st = k.c.known_status();
     assert_eq!(st.get("state").unwrap().as_str(), Some("down"));
     assert!(st.get("why").unwrap().as_str().unwrap().contains("would"));
-    assert_eq!(st.get("bad").unwrap().as_arr().unwrap().len(), 1);
+    // every bundle the template backs or proposes that it doesn't judge valid: its own A (it wants B now) and the stranger's
+    assert_eq!(st.get("bad").unwrap().as_arr().unwrap().len(), 2);
     let mut w = World::new();
     w.cfg.known = false;
     assert_eq!(w.checker().known_status(), Value::Null);
@@ -603,7 +613,7 @@ fn at_start_it_finds_strangers() {
     let e = Enf(w.e.clone());
     w.e.borrow_mut().held = vec![(130, "bb".into())];
     w.e.borrow_mut().policy = KNOWN.into();
-    write_rec(&w.dir, &Rec { down: None, bad: vec![], handed: vec![id(A)] }).unwrap();
+    write_rec(&w.dir, &Rec { down: None, bad: vec![], handed: vec![id(A)], ..Rec::default() }).unwrap();
     w.e.borrow_mut().proposed.push(parse(&format!(r#"{{"sidechainId": 130, "transaction": "{}"}}"#, crate::checker::base64(A))));
     w.e.borrow_mut().props = vec![id(A)];
     let said = at_start(&e, &e, &w.dir, 130).unwrap();
@@ -659,9 +669,9 @@ fn an_end_says_down_first() {
     assert_eq!(read_rec(&d).unwrap().unwrap().down.as_deref(), Some("stopped"));
     assert_eq!(down_at(&d, "the watchdog"), None);
     assert_eq!(read_rec(&d).unwrap().unwrap().down.as_deref(), Some("stopped"), "an earlier down is kept");
-    write_rec(&d, &Rec { down: None, bad: vec![x()], handed: vec![id(A)] }).unwrap();
+    write_rec(&d, &Rec { down: None, bad: vec![x()], handed: vec![id(A)], ..Rec::default() }).unwrap();
     down_at(&d, "the watchdog");
-    assert_eq!(read_rec(&d).unwrap().unwrap(), Rec { down: Some("the watchdog".into()), bad: vec![x()], handed: vec![id(A)] }, "its lists kept");
+    assert_eq!(read_rec(&d).unwrap().unwrap(), Rec { down: Some("the watchdog".into()), bad: vec![x()], handed: vec![id(A)], ..Rec::default() }, "its lists kept");
     std::fs::write(format!("{}/known", d), "nonsense").unwrap();
     assert!(down_at(&d, "x").unwrap().contains("can't be read"));
     assert!(crate::known::note(&d).contains("stays at NONE"));
@@ -691,7 +701,10 @@ fn deciding_says_when_it_is_in_doubt() {
     look(&mut c, &w);
     assert_eq!(c.in_doubt.as_deref(), Some("the sidechain switched to another branch"));
     look(&mut c, &w);
-    assert_eq!(c.in_doubt, None, "once");
+    assert_eq!(c.in_doubt.as_deref(), Some("the sidechain switched to another branch"), "kept until a cycle that saw it ends");
+    c.switched = None; // as a cycle's end does
+    look(&mut c, &w);
+    assert_eq!(c.in_doubt, None, "then clear");
     // a hidden branch could catch up with the one its bundle is on (as units_b's lead: three matched, min_lead 2)
     let w = World::new();
     let mut c = w.checker();
@@ -871,4 +884,95 @@ fn ack_mode_propose_stops_for_any_kind_but_freebanks() {
     }
     assert_eq!(w.e.borrow().proposed.len(), 2);
     assert_eq!(heard(&c, "hands the enforcer no bundle"), 0);
+}
+
+// ---------------------------------------------------------------- the record, kept right
+#[test]
+fn a_bundle_that_failed_then_came_back_stays_bad() {
+    let mut k = K::up();
+    k.c.known.as_mut().unwrap().rec.bad = vec![x()];
+    k.settled(&x(), "failed");
+    k.settled(&x(), "submitted"); // stored and listed again: its last word isn't settled
+    write_rec(&k.c.dir, &k.c.known.as_ref().unwrap().rec).unwrap();
+    k.vote(None).unwrap();
+    assert_eq!(k.rec().bad, vec![x()], "on disk");
+    assert_eq!(k.c.known.as_ref().unwrap().rec.bad, vec![x()], "and in memory");
+}
+
+#[test]
+fn going_up_checks_again_at_the_next_poll() {
+    let mut k = K::new();
+    k.e().policy = NONE.into();
+    k.handed(A);
+    k.e().props = vec![id(A)];
+    assert!(k.vote(Some(A)).unwrap());
+    assert!(k.up_now());
+    let kn = k.c.known.as_ref().unwrap();
+    assert!(kn.recheck, "the template read right after setting KNOWN may predate it: read again");
+    assert_eq!(kn.unchecked, 0);
+}
+
+#[test]
+fn a_refused_hand_over_isnt_remembered() {
+    let mut k = K::up();
+    k.e().policy = KNOWN.into();
+    let f = format!("{}/known", k.c.dir);
+    let _ = std::fs::remove_file(&f);
+    std::fs::create_dir_all(&f).unwrap();
+    k.vote(Some(A)).unwrap();
+    assert!(k.e().proposed.is_empty());
+    assert!(!k.c.known.as_ref().unwrap().rec.handed.contains(&id(A)), "not in memory either, so the next try writes it first");
+    std::fs::remove_dir(&f).unwrap();
+    for _ in 0..8 {
+        k.w.ecash(); // it tries again after propose_every eCash blocks
+        k.c.sync().unwrap();
+        let _ = k.vote(Some(A));
+        if !k.e().proposed.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(k.e().proposed.len(), 1, "handed over once the record can be written");
+    assert!(k.rec().handed.contains(&id(A)), "and the record says so");
+}
+
+#[test]
+fn nothing_written_once_a_stop_begins() {
+    if !alone(module_path!(), "nothing_written_once_a_stop_begins") {
+        return;
+    }
+    let mut k = K::up();
+    let before = k.rec().handed;
+    k.c.known.as_mut().unwrap().rec.handed.push(x());
+    crate::checker::STOPPING.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(!k.c.known_keep(), "the stop's own record is the last word");
+    assert_eq!(k.rec().handed, before);
+}
+
+/// How long known mode's prune takes on a mainnet-length eCash chain, with the most bundles it remembers. Run by hand:
+/// cargo test --release -- --ignored --nocapture prune_on_a_mainnet_length_chain
+#[test]
+#[ignore]
+fn prune_on_a_mainnet_length_chain() {
+    let mut k = K::up();
+    let n = 1_000_000usize;
+    let chain: Vec<String> = (0..n).map(|i| format!("{:064x}", i)).collect();
+    let mut info = std::collections::HashMap::new();
+    for (i, m) in chain.iter().enumerate() {
+        // an event in one block in a hundred, for a bundle it doesn't remember
+        let events = if i % 100 == 0 { vec![(format!("{:064x}", i + 7), "submitted".to_string())] } else { vec![] };
+        info.insert(m.clone(), Info { time: 0, commit: None, events });
+    }
+    k.c.eca.chain = chain;
+    k.c.eca.info = info;
+    let kn = k.c.known.as_mut().unwrap();
+    kn.rec.handed = (0..crate::known::HANDED_MAX).map(|i| format!("{:064x}", u64::MAX - i as u64)).collect();
+    kn.rec.bad = vec![x()];
+    let t = std::time::Instant::now();
+    k.c.known_prune();
+    let one_pass = t.elapsed().as_secs_f64();
+    let t = std::time::Instant::now();
+    let _ = k.c.eca.history(&unhex(&x()));
+    let per_id = t.elapsed().as_secs_f64();
+    eprintln!("prune, one pass: {:.3} s; the old way (one pass a bundle, {} bundles): about {:.1} s", one_pass, crate::known::HANDED_MAX + 1, per_id * (crate::known::HANDED_MAX + 1) as f64);
+    assert_eq!(k.c.known.as_ref().unwrap().rec.handed.len(), crate::known::HANDED_MAX, "none settled, none dropped");
 }

@@ -20,7 +20,7 @@ use crate::enforcer::{dget, odd, timeout_for, CallFailed, Rpc};
 use crate::json::{self, int, obj, s, Value};
 use crate::format::Kind;
 use crate::util::{disp, hex, unhex, H32};
-use std::io::Write;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 pub const KNOWN: &str = "WITHDRAWAL_BUNDLE_POLICY_KNOWN";
@@ -29,17 +29,20 @@ const M3_TAG: [u8; 4] = [0xD4, 0x5A, 0xA9, 0x43];
 const M4_TAG: [u8; 4] = [0xD7, 0x7D, 0x17, 0x76];
 /// handed-over bundles it remembers: a stored bundle shows in the template only once it is first in line, so the list outlives
 /// restarts. Settled ones are dropped; past this, the oldest
-const HANDED_MAX: usize = 256;
+pub(crate) const HANDED_MAX: usize = 256;
 const GLOBAL: &str = "NONE turns off automatic votes (KNOWN) for every sidechain, not only this one";
 
 /// The mode's record in the checker's folder, `known`. down: why it went down, None while up. bad: bundle IDs the enforcer backed or
 /// proposed for its slot that SideSnark didn't judge valid. handed: bundle IDs it handed over, each written before its hand-over.
-/// IDs are hex in raw order, as the enforcer's calls show them.
+/// acked: (slot, bundle ID) of its own explicit acks while up, at most one a slot, each written before its ack: a bundle it judges
+/// valid that someone else listed first, which KNOWN doesn't back (only what this enforcer stores). IDs are hex in raw order, as the
+/// enforcer's calls show them.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Rec {
     pub down: Option<String>,
     pub bad: Vec<String>,
     pub handed: Vec<String>,
+    pub acked: Vec<(i64, String)>,
 }
 
 pub fn read_rec(dir: &str) -> Result<Option<Rec>, String> {
@@ -52,7 +55,8 @@ pub fn read_rec(dir: &str) -> Result<Option<Rec>, String> {
     let bad = || "not a known-mode record".to_string();
     let mut keys = v.keys();
     keys.sort_unstable();
-    if keys != ["bad", "down", "handed"] {
+    // a record from before own acks has no "acked"
+    if keys != ["bad", "down", "handed"] && keys != ["acked", "bad", "down", "handed"] {
         return Err(bad());
     }
     let ids = |k: &str| -> Result<Vec<String>, String> {
@@ -70,7 +74,19 @@ pub fn read_rec(dir: &str) -> Result<Option<Rec>, String> {
         Some(Value::Str(w)) => Some(w.clone()),
         _ => return Err(bad()),
     };
-    Ok(Some(Rec { down, bad: ids("bad")?, handed: ids("handed")? }))
+    let mut acked = vec![];
+    if let Some(a) = v.get("acked") {
+        for x in a.as_arr().ok_or_else(bad)? {
+            match x.as_arr().map(|p| p.as_slice()) {
+                Some([sl, id]) => match (sl.as_int(), id.as_str()) {
+                    (Some(sl), Some(h)) if (0..=255).contains(&sl) && crate::enforcer::is_hash(h) && !acked.iter().any(|(x, _)| *x == sl) => acked.push((sl, h.to_string())),
+                    _ => return Err(bad()),
+                },
+                _ => return Err(bad()),
+            }
+        }
+    }
+    Ok(Some(Rec { down, bad: ids("bad")?, handed: ids("handed")?, acked }))
 }
 
 /// written whole, as the takeover guard's record: a temporary file of this process's own, synced, then renamed over the old one. The
@@ -78,13 +94,9 @@ pub fn read_rec(dir: &str) -> Result<Option<Rec>, String> {
 pub fn write_rec(dir: &str, r: &Rec) -> std::io::Result<()> {
     let f = format!("{}/known", dir);
     let ids = |v: &[String]| Value::Arr(v.iter().map(|x| s(x)).collect());
-    let j = obj(vec![("down", r.down.as_ref().map(|w| s(w)).unwrap_or(Value::Null)), ("bad", ids(&r.bad)), ("handed", ids(&r.handed))]);
-    let t = format!("{}.tmp{}", f, std::process::id());
-    let mut o = std::fs::File::create(&t)?;
-    o.write_all(json::dump(&j).as_bytes())?;
-    o.flush()?;
-    o.sync_all()?;
-    std::fs::rename(&t, &f)
+    let acked = Value::Arr(r.acked.iter().map(|(sl, h)| Value::Arr(vec![int(*sl), s(h)])).collect());
+    let j = obj(vec![("down", r.down.as_ref().map(|w| s(w)).unwrap_or(Value::Null)), ("bad", ids(&r.bad)), ("handed", ids(&r.handed)), ("acked", acked)]);
+    crate::util::durable_write(&f, json::dump(&j).as_bytes())
 }
 
 // ---------------------------------------------------------------- the enforcer's template server
@@ -315,8 +327,12 @@ pub fn look_all(enf: &dyn Rpc, templates: &dyn Rpc, slots: &[i64]) -> Result<Opt
     }
     let tpl = templates.call("Templates", "getblocktemplate", &template_request())?;
     let t2 = tip(enf)?;
-    let prev = dget(&tpl, "previousblockhash")?.and_then(|x| x.as_str()).map(|x| x.to_string());
-    if t1 != t2 || prev.as_deref() != Some(t1.as_str()) {
+    let prev = match dget(&tpl, "previousblockhash")?.and_then(|x| x.as_str()) {
+        Some(p) => p.to_string(),
+        // no tip to match: it doesn't read, not "eCash moved" asked again forever
+        None => return Ok(Some(Err("no previousblockhash".to_string()))),
+    };
+    if t1 != t2 || prev != t1 {
         return Ok(None);
     }
     let data = dget(&tpl, "coinbasetxn")?.and_then(|c| c.get("data")).and_then(|d| d.as_str());
@@ -349,7 +365,20 @@ pub struct Known {
     pub until: Option<String>,
     /// the enforcer's template server (settings: template_addr)
     pub templates: Box<dyn Rpc>,
+    /// while up: looks in a row that found eCash moved (or a template on another tip); at UNCHECKED_MAX it goes down
+    pub unchecked: u32,
+    /// by slot: an own ack it removed (the bundle, eCash's tip then, looks since). A cached template may still show its vote: passed
+    /// for at most UNCHECKED_MAX looks, and none once eCash has moved on (the template is rebuilt)
+    pub stale: std::collections::BTreeMap<i64, (String, Option<String>, u32)>,
+    /// by slot: the bundle it judges valid, pending and not backed, and for how many looks in a row
+    pub unbacked: std::collections::BTreeMap<i64, (String, u32)>,
 }
+
+/// while up, this many looks in a row that can't check the template take known mode down (at_start_all gives up after 20 tries too)
+pub const UNCHECKED_MAX: u32 = 20;
+/// looks in a row with the bundle it judges valid pending and not backed: then a bundle it handed over gets its ack by ID too (KNOWN
+/// should have backed it), and at twice this, an ALARM
+pub const UNBACKED_POLLS: u32 = 6;
 
 impl Known {
     /// from the record a stop, a crash or the watchdog left; a start always begins down
@@ -359,7 +388,7 @@ impl Known {
             Ok(None) => (Rec::default(), None),
             Err(e) => (Rec::default(), Some(format!("known mode: its record can't be read ({}): starting from an empty one. A bundle it handed over before may now count as a stranger's, which only keeps KNOWN off", e))),
         };
-        (Known { rec, up: false, may_restore: true, recheck: false, last: Default::default(), until: None, templates }, said)
+        (Known { rec, up: false, may_restore: true, recheck: false, last: Default::default(), until: None, templates, unchecked: 0, stale: Default::default(), unbacked: Default::default() }, said)
     }
 }
 
@@ -406,7 +435,9 @@ pub fn at_start_all(enf: &dyn Rpc, templates: &dyn Rpc, dir: &str, slots: &[i64]
         };
         for (slot, sn) in &sns {
             for x in sn.backs.iter().chain(sn.proposes.iter()) {
-                if !rec.handed.contains(x) && !rec.bad.contains(x) {
+                // its own ack, written before it was made (the answer may have been lost in a crash), is no stranger's
+                let own = rec.acked.iter().any(|(sl, h)| sl == slot && h == x) && sn.backs.as_ref() == Some(x);
+                if !rec.handed.contains(x) && !rec.bad.contains(x) && !own {
                     rec.bad.push(x.clone());
                     said.push(format!(
                         "ALARM: known mode: the enforcer stores bundle {} for slot {}, which this checker didn't hand over, and its next block would {} it. KNOWN stays off (NONE) while that bundle is pending or proposed: a stored bundle can't be removed",
@@ -421,6 +452,8 @@ pub fn at_start_all(enf: &dyn Rpc, templates: &dyn Rpc, dir: &str, slots: &[i64]
     if rec.down.is_none() {
         rec.down = Some("starting: a start begins at NONE, and KNOWN comes back once clean".into());
     }
+    // down, ack mode owns the acks (the restore removes every one before KNOWN): none is known mode's any more
+    rec.acked.clear();
     if let Err(e) = write_rec(dir, &rec) {
         said.push(format!("ALARM: known mode: its record can't be written ({}): setting NONE anyway", e));
     }
@@ -496,14 +529,33 @@ fn set_last(cs: &mut [Checker], got: &[(Vec<String>, Seen)]) {
     let slots = slots_of(cs);
     kn_mut(cs).last = slots.into_iter().zip(got.iter().map(|x| x.1.clone())).collect();
 }
-/// each chain's ack-mode vote, in turn
-fn vote_all(cs: &mut [Checker], wants: &[Want], with_tx: bool) -> Result<Vec<bool>, CallFailed> {
+/// each chain's ack-mode vote, in turn. One chain's failed call doesn't stop the others' votes (a slot's call can fail alone): every
+/// chain votes, then the first failure is returned, and the cycle runs again
+pub fn vote_all(cs: &mut [Checker], wants: &[Want], with_tx: bool) -> Result<Vec<bool>, CallFailed> {
     let mut out = vec![];
+    let mut first: Option<CallFailed> = None;
     for (i, (w, tx)) in wants.iter().enumerate() {
         let tx = if with_tx { tx.clone() } else { None };
-        out.push(lend(cs, i, |c| c.vote(*w, tx.as_deref()))?);
+        match lend(cs, i, |c| c.vote(*w, tx.as_deref())) {
+            Ok(v) => out.push(v),
+            Err(e) => {
+                out.push(false);
+                // this chain abstains: its own acks come off, and the others vote on. Only if even that fails is its slot unsafe
+                // without a clearing: then the cycle fails, with no heartbeat, and the watchdog clears
+                let t: String = e.0.chars().take(200).collect();
+                match cs[i].abstain() {
+                    Ok(()) => cs[i].say("ALARM", &format!("its vote call failed ({}): it abstains this cycle, and tries again at the next", t), Some(format!("abstains {}", t))),
+                    Err(_) => {
+                        first.get_or_insert(e);
+                    }
+                }
+            }
+        }
     }
-    Ok(out)
+    match first {
+        Some(e) => Err(e),
+        None => Ok(out),
+    }
 }
 /// the explicit acks for watched slots: (which chain, its m6id as the enforcer gave it, hex)
 fn acks_of(cs: &[Checker], st: &Value) -> Result<Vec<(usize, Value, String)>, CallFailed> {
@@ -521,10 +573,29 @@ fn acks_of(cs: &[Checker], st: &Value) -> Result<Vec<(usize, Value, String)>, Ca
     Ok(out)
 }
 
+/// every bundle the template backs or proposes for any watched slot that this checker doesn't judge valid there: all go on the bad
+/// list when it goes down, not only the first found, so KNOWN can't come back while another is pending
+fn all_bad(got: &[(Vec<String>, Seen)], ws: &[Option<String>]) -> Vec<String> {
+    let mut out = vec![];
+    for (i, (_, sn)) in got.iter().enumerate() {
+        let w = ws.get(i).cloned().flatten();
+        for b in sn.backs.iter().chain(sn.proposes.iter()) {
+            if Some(b) != w.as_ref() && !out.contains(b) {
+                out.push(b.clone());
+            }
+        }
+    }
+    out
+}
+
 /// Down: the record first, then NONE (unless someone else already set it), then ack mode for every watched slot. Said loudly.
 fn known_down_all(cs: &mut [Checker], why: &str, bad: Option<String>, set_none: bool) -> Result<(), CallFailed> {
+    known_down_bad(cs, why, bad.into_iter().collect(), set_none)
+}
+
+fn known_down_bad(cs: &mut [Checker], why: &str, bad: Vec<String>, set_none: bool) -> Result<(), CallFailed> {
     let k = kn_mut(cs);
-    if let Some(b) = bad {
+    for b in bad {
         if !k.rec.bad.contains(&b) {
             k.rec.bad.push(b);
         }
@@ -534,12 +605,16 @@ fn known_down_all(cs: &mut [Checker], why: &str, bad: Option<String>, set_none: 
         k.may_restore = false;
     }
     k.up = false;
+    // its own acks go to ack mode, which keeps the one it wants and removes the rest, with no ALARM for its own
+    let acked = std::mem::take(&mut k.rec.acked);
+    k.stale.clear();
+    k.unbacked.clear();
     cs[0].known_keep();
     if set_none {
         cs[0].act("SetWithdrawalBundlePolicy", &obj(vec![("policy", s(NONE))]), false)?;
     }
     for c in cs.iter_mut() {
-        c.set = Some(Default::default()); // ack mode starts from no acks of its own
+        c.set = Some(acked.iter().filter(|(sl, _)| *sl == c.slot).map(|(_, h)| h.clone()).collect()); // ack mode starts from its own acks
     }
     let whose = if cs.len() == 1 { format!("slot {}'s valid bundles", cs[0].slot) } else { format!("the valid bundles of every chain it watches ({})", slots_or(&slots_of(cs))) };
     let t = format!("known mode: {}. The enforcer's bundle policy is NONE: {}. This checker backs {} by explicit ack meanwhile, and puts KNOWN back only after a restart, once clean", why, GLOBAL, whose);
@@ -583,56 +658,165 @@ pub fn known_vote_all(cs: &mut [Checker], wants: &[Want]) -> Result<Vec<bool>, C
         known_down_all(cs, &why, None, !none)?;
         return vote_all(cs, wants, true);
     }
-    // an explicit ack wins over KNOWN: none of its own while up, so any for a watched slot is someone else's
-    let mut removed = false;
-    for (i, id, h) in acks_of(cs, &st)? {
-        cs[i].say("ALARM", &format!("someone added a vote for {}: removed", shown(&h)), None);
-        let sl = cs[i].slot;
-        cs[i].act("SetWithdrawalBundleAck", &obj(vec![("sidechainNumber", int(sl)), ("m6id", id), ("ack", Value::Bool(false))]), false)?;
-        removed = true;
-    }
+    // doubt first: nothing below may fail the cycle with KNOWN on while a chain is in doubt
     if let Some(i) = cs.iter().position(|c| c.in_doubt.is_some()) {
         let why = named(cs, i, &format!("in doubt: {}", cs[i].in_doubt.clone().unwrap_or_default()));
         known_down_all(cs, &why, None, true)?;
         return vote_all(cs, wants, true);
     }
     let ws: Vec<Option<String>> = wants.iter().map(|w| w.0.map(|x| hex(&x))).collect();
-    let slots = slots_of(cs);
-    let got = match look_all(cs[0].enf.as_ref(), kn(cs).templates.as_ref(), &slots)? {
-        None => {
-            kn_mut(cs).recheck = true;
-            return Ok(vec![false; n]);
+    // an explicit ack wins over KNOWN. Its own (in the record, written before it was made) are kept while still wanted; any other for
+    // a watched slot is someone else's: removed, and known mode goes down (it can't tell what else they changed)
+    let acks = acks_of(cs, &st)?;
+    let mut foreign = None;
+    for (i, id, h) in &acks {
+        let sl = cs[*i].slot;
+        if kn(cs).rec.acked.iter().any(|(x, a)| *x == sl && a == h) {
+            continue;
         }
-        Some(Err(e)) => {
+        cs[*i].say("ALARM", &format!("someone added a vote for {}: removed", shown(h)), None);
+        cs[*i].act("SetWithdrawalBundleAck", &obj(vec![("sidechainNumber", int(sl)), ("m6id", id.clone()), ("ack", Value::Bool(false))]), false)?;
+        foreign.get_or_insert(*i);
+    }
+    if let Some(i) = foreign {
+        let why = named(cs, i, "someone else added an explicit ack for a watched slot");
+        known_down_all(cs, &why, None, true)?;
+        return vote_all(cs, wants, true);
+    }
+    // its own acks no longer wanted come off before the look; one already gone counts as removed. A removal that fails fails the cycle
+    // (the record keeps the ack, so the next cycle tries again), and no new ack is made meanwhile
+    let tip = cs[0].eca.chain.last().cloned();
+    for (sl, h) in kn(cs).rec.acked.clone() {
+        let i = match cs.iter().position(|c| c.slot == sl) {
+            Some(i) => i,
+            None => continue,
+        };
+        let there = acks.iter().find(|(j, _, x)| *j == i && *x == h);
+        if ws[i].as_deref() == Some(h.as_str()) && there.is_some() {
+            continue;
+        }
+        if let Some((_, id, _)) = there {
+            cs[i].act("SetWithdrawalBundleAck", &obj(vec![("sidechainNumber", int(sl)), ("m6id", id.clone()), ("ack", Value::Bool(false))]), false)?;
+            kn_mut(cs).stale.insert(sl, (h.clone(), tip.clone(), 0));
+        }
+        kn_mut(cs).rec.acked.retain(|(x, a)| !(*x == sl && *a == h));
+        cs[0].known_keep();
+    }
+    let slots = slots_of(cs);
+    let got = match look_all(cs[0].enf.as_ref(), kn(cs).templates.as_ref(), &slots) {
+        // eCash moved while it read: again at the next poll, but not forever. A template that never matches the tip (a stalled
+        // validator, say) is no check at all
+        Ok(None) => {
+            let k = kn_mut(cs);
+            k.recheck = true;
+            k.unchecked += 1;
+            if k.unchecked < UNCHECKED_MAX {
+                return Ok(vec![false; n]);
+            }
+            let why = format!("the enforcer's template didn't match its tip at {} looks in a row", UNCHECKED_MAX);
+            known_down_all(cs, &why, None, true)?;
+            return vote_all(cs, wants, true);
+        }
+        Ok(Some(Err(e))) => {
             known_down_all(cs, &format!("the enforcer's template doesn't read ({})", e), None, true)?;
             return vote_all(cs, wants, true);
         }
-        Some(Ok(x)) => x,
+        // a template server that doesn't answer is no check either: down, as OPERATIONS section 4 says, not a failed cycle that leaves
+        // KNOWN on
+        Err(e) => {
+            let t: String = e.0.chars().take(200).collect();
+            known_down_all(cs, &format!("can't look at the enforcer's template ({})", t), None, true)?;
+            return vote_all(cs, wants, true);
+        }
+        Ok(Some(Ok(x))) => {
+            kn_mut(cs).unchecked = 0;
+            x
+        }
     };
-    if removed {
-        // a cached template may not show the removal yet
-        kn_mut(cs).recheck = true;
-    } else {
-        for i in 0..n {
-            if let Some((why, bad)) = fault(&got[i].1, ws[i].as_deref()) {
-                set_last(cs, &got);
-                let why = named(cs, i, &why);
-                known_down_all(cs, &why, bad, true)?;
-                return vote_all(cs, wants, true);
+    // the one rule, for every slot. A template that still backs an own ack just removed is passed, for a cached template's sake:
+    // each such look counts toward UNCHECKED_MAX, and once eCash's tip has moved (a rebuilt template) it is a fault
+    for i in 0..n {
+        let sl = cs[i].slot;
+        let mut sn = got[i].1.clone();
+        let was = kn(cs).stale.get(&sl).cloned();
+        match was {
+            Some((h, t, k)) if sn.backs.as_ref() == Some(&h) && t == tip && k < UNCHECKED_MAX => {
+                kn_mut(cs).stale.insert(sl, (h, t, k + 1));
+                kn_mut(cs).recheck = true;
+                sn.backs = None;
             }
+            Some(_) => {
+                kn_mut(cs).stale.remove(&sl);
+            }
+            None => {}
+        }
+        if let Some((why, _)) = fault(&sn, ws[i].as_deref()) {
+            set_last(cs, &got);
+            let why = named(cs, i, &why);
+            known_down_bad(cs, &why, all_bad(&got, &ws), true)?;
+            return vote_all(cs, wants, true);
         }
     }
     let (mut out, mut listed) = (vec![], vec![]);
     for i in 0..n {
         let (pending, sn) = &got[i];
         let l = ws[i].as_ref().map(|w| pending.contains(w)).unwrap_or(false);
-        if let (Some(w), true) = (&ws[i], l) {
-            if sn.backs.as_ref() != Some(w) {
-                cs[i].say("info", &format!("the enforcer doesn't back bundle {} yet", shown(w)), Some(format!("not backed {}", w)));
+        let sl = cs[i].slot;
+        let backed = l && sn.backs == ws[i];
+        out.push(backed);
+        listed.push(l);
+        // its own ack for a bundle no longer pending (paid, failed, gone) steers nothing: removed, and tried again next cycle if that fails
+        if let Some((_, h)) = kn(cs).rec.acked.iter().find(|(x, _)| *x == sl).cloned() {
+            if !pending.contains(&h) {
+                let r = cs[i].act("SetWithdrawalBundleAck", &obj(vec![("sidechainNumber", int(sl)), ("m6id", json::hexv(&h)), ("ack", Value::Bool(false))]), false);
+                if r.is_ok() {
+                    kn_mut(cs).rec.acked.retain(|(x, _)| *x != sl);
+                    cs[0].known_keep();
+                }
             }
         }
-        out.push(l && sn.backs == ws[i]);
-        listed.push(l);
+        let w = match (&ws[i], l) {
+            (Some(w), true) if !backed => w.clone(),
+            _ => {
+                kn_mut(cs).unbacked.remove(&sl);
+                continue;
+            }
+        };
+        cs[i].say("info", &format!("the enforcer doesn't back bundle {} yet", shown(&w)), Some(format!("not backed {}", w)));
+        let polls = match kn(cs).unbacked.get(&sl) {
+            Some((x, k)) if *x == w => k + 1,
+            _ => 1,
+        };
+        kn_mut(cs).unbacked.insert(sl, (w.clone(), polls));
+        if polls >= 2 * UNBACKED_POLLS {
+            cs[i].say(
+                "ALARM",
+                &format!("the enforcer's next block still doesn't back bundle {}, which this checker judges valid, after {} looks: its acks or hand-overs aren't kept", shown(&w), polls),
+                Some(format!("never backed {}", w)),
+            );
+        }
+        // the ack by ID: for a bundle someone else listed first, which this enforcer doesn't store (KNOWN backs nothing for it), and for
+        // one it handed over that KNOWN hasn't backed in UNBACKED_POLLS looks. Only with no own ack recorded for the slot (a removal
+        // must have worked first), and the record written before the ack
+        let handed = kn(cs).rec.handed.contains(&w);
+        if kn(cs).rec.acked.iter().any(|(x, _)| *x == sl) || (handed && polls < UNBACKED_POLLS) {
+            continue;
+        }
+        kn_mut(cs).rec.acked.push((sl, w.clone()));
+        if !cs[0].known_keep() {
+            kn_mut(cs).rec.acked.retain(|(x, _)| *x != sl);
+            cs[i].say("ALARM", &format!("didn't ack bundle {}: its record can't be written", shown(&w)), None);
+            continue;
+        }
+        // adds: an ack whose answer is lost may still be applied, so it counts as unsure at a stop (main.rs clear_late). One that fails
+        // stays in the record until the next cycle finds it isn't there
+        match cs[i].act("SetWithdrawalBundleAck", &obj(vec![("sidechainNumber", int(sl)), ("m6id", json::hexv(&w)), ("ack", Value::Bool(true))]), true) {
+            Ok(_) => cs[i].say("info", &format!("acked bundle {} by ID: the enforcer doesn't store it, so KNOWN doesn't back it", shown(&w)), None),
+            Err(e) => {
+                let t: String = e.0.chars().take(200).collect();
+                cs[i].say("ALARM", &format!("acking bundle {} failed: {}. It tries again at the next look", shown(&w), t), None);
+            }
+        }
     }
     set_last(cs, &got);
     for (i, (w, tx)) in wants.iter().enumerate() {
@@ -708,7 +892,14 @@ fn known_restore_all(cs: &mut [Checker], wants: &[Want], listed: &[bool]) -> Res
     for c in cs.iter_mut() {
         c.set = Some(Default::default());
     }
-    cs[0].act("SetWithdrawalBundlePolicy", &obj(vec![("policy", s(KNOWN))]), false)?;
+    {
+        let k = kn_mut(cs);
+        k.rec.acked.clear();
+        k.stale.clear();
+        k.unbacked.clear();
+    }
+    // adds: a KNOWN whose answer is lost may still be applied after a stop's clearing, so it counts as unsure (main.rs clear_late)
+    cs[0].act("SetWithdrawalBundlePolicy", &obj(vec![("policy", s(KNOWN))]), true)?;
     let ws: Vec<Option<String>> = wants.iter().map(|w| w.0.map(|x| hex(&x))).collect();
     let checked = match look_all(cs[0].enf.as_ref(), kn(cs).templates.as_ref(), &slots) {
         Ok(Some(Ok(x))) => Ok(x),
@@ -719,10 +910,10 @@ fn known_restore_all(cs: &mut [Checker], wants: &[Want], listed: &[bool]) -> Res
     match checked {
         Ok(got) => {
             for i in 0..n {
-                if let Some((why, bad)) = fault(&got[i].1, ws[i].as_deref()) {
+                if let Some((why, _)) = fault(&got[i].1, ws[i].as_deref()) {
                     set_last(cs, &got);
                     let why = named(cs, i, &why);
-                    known_down_all(cs, &why, bad, true)?;
+                    known_down_bad(cs, &why, all_bad(&got, &ws), true)?;
                     until_all(cs, &format!("the check after setting KNOWN found trouble: {}", why));
                     return vote_all(cs, wants, false);
                 }
@@ -733,6 +924,9 @@ fn known_restore_all(cs: &mut [Checker], wants: &[Want], listed: &[bool]) -> Res
             k.up = true;
             k.until = None;
             k.rec.down = None;
+            // the check right after setting KNOWN may have read a cached template from before it: look again at the next poll
+            k.recheck = true;
+            k.unchecked = 0;
             cs[0].known_keep();
             let t = if n == 1 {
                 format!("known mode: the enforcer's bundle policy is KNOWN again, and its next block backs or proposes nothing for slot {} but the bundle this checker judges valid", cs[0].slot)
@@ -778,9 +972,17 @@ pub fn known_status_all(cs: &[Checker]) -> Value {
 
 impl Checker {
     /// keep the record on disk; a write that fails is said, and costs nothing else: down still sets NONE (the guard's order)
-    fn known_keep(&mut self) -> bool {
+    pub(crate) fn known_keep(&mut self) -> bool {
         let r = self.known.as_ref().unwrap().rec.clone();
-        match write_rec(&self.cfg.gdir, &r) {
+        // under the vote lock, as the stop thread writes its "down": once a stop has begun, its record is the last word
+        let w = {
+            let _g = crate::checker::VOTE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if crate::checker::STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
+                return false;
+            }
+            write_rec(&self.cfg.gdir, &r)
+        };
+        match w {
             Ok(()) => true,
             Err(e) => {
                 self.say("ALARM", &format!("known mode: its record can't be written ({})", e), None);
@@ -801,12 +1003,18 @@ impl Checker {
             None => true,
             Some(k) if k.rec.handed.contains(&h) => true,
             Some(k) => {
+                let before = k.rec.handed.clone();
                 k.rec.handed.push(h);
                 let n = k.rec.handed.len();
                 if n > HANDED_MAX {
                     k.rec.handed.drain(..n - HANDED_MAX);
                 }
-                self.known_keep()
+                if self.known_keep() {
+                    return true;
+                }
+                // not written: not handed either, and the next try writes it again (it must not pass on the list in memory alone)
+                self.known.as_mut().unwrap().rec.handed = before;
+                false
             }
         }
     }
@@ -843,11 +1051,25 @@ impl Checker {
 
     /// bundles eCash has settled leave both lists: the enforcer keeps a paid one as a tombstone it never backs, and a failed one comes
     /// back only if someone stores it again, which shows
-    fn known_prune(&mut self) {
-        let done = |c: &Checker, h: &str| unhex(h).map(|b| c.eca.history(&b).iter().any(|e| e == "succeeded" || e == "failed")).unwrap_or(false);
+    pub(crate) fn known_prune(&mut self) {
         let r = self.known.as_ref().unwrap().rec.clone();
-        let handed: Vec<String> = r.handed.iter().filter(|h| !done(self, h)).cloned().collect();
-        let bad: Vec<String> = r.bad.iter().filter(|h| !done(self, h)).cloned().collect();
+        // each remembered bundle's last event, from one pass over eCash (not one pass a bundle: up to 256 of them, each cycle)
+        let want: HashSet<&String> = r.handed.iter().chain(r.bad.iter()).collect();
+        let mut last: HashMap<&String, &str> = HashMap::new();
+        if !want.is_empty() {
+            for m in &self.eca.chain {
+                if let Some(i) = self.eca.info.get(m) {
+                    for (x, e) in &i.events {
+                        if let Some(k) = want.get(x) {
+                            last.insert(k, e.as_str());
+                        }
+                    }
+                }
+            }
+        }
+        let done = |h: &String| matches!(last.get(h), Some(&"succeeded") | Some(&"failed"));
+        let handed: Vec<String> = r.handed.iter().filter(|h| !done(h)).cloned().collect();
+        let bad: Vec<String> = r.bad.iter().filter(|h| !done(h)).cloned().collect();
         if handed != r.handed || bad != r.bad {
             let k = self.known.as_mut().unwrap();
             k.rec.handed = handed;

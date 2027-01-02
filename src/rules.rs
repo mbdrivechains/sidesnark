@@ -62,6 +62,9 @@ pub struct RulesCfg {
 
 pub const MAX_ASKS: usize = 200;
 pub const MAX_REPLY: usize = 8 << 20;
+/// what each line of the answer kept costs against the cap, on top of its bytes: a String's own header and the allocator's smallest
+/// block. An empty line costs the program one byte and the checker far more, so many short lines can't hold many times the cap
+pub const LINE_COST: usize = 64;
 pub const BYTES_PER_ASK: usize = 32; // FreeBank asks once per deposit, and each deposit's record names its eCash block
 pub const MAX_ANSWERS: usize = 64 << 20; // bytes of answers in one run, repeats included
 pub const MAX_QUEUED: usize = 1 << 20; // answers not yet read when it asks again: FreeBank reads each answer before its next question
@@ -126,7 +129,8 @@ pub fn answer(q: &str, upto: usize, eca: &Ecash, enf: &dyn Rpc, secs: f64, mmr: 
     }
     if q[0] == "l1at" && q.len() == 2 {
         return match num(q[1]) {
-            Some(h) if h as usize <= upto => eca.chain[h as usize].clone(),
+            // get(): a pins job at start runs before any eCash sync, when the chain is still empty
+            Some(h) if h as usize <= upto => eca.chain.get(h as usize).cloned().unwrap_or_else(|| "NONE".into()),
             _ => "NONE".into(),
         };
     }
@@ -397,6 +401,10 @@ impl Rules {
                     send(b, &mut queued);
                 } else {
                     lines.push(l);
+                    size += LINE_COST;
+                    if size > max_reply {
+                        break 'talk Said::Stopped(Verdict::no("CANTTELL", "the program said too much"));
+                    }
                 }
             }
             buf.drain(..from);
@@ -414,7 +422,7 @@ impl Rules {
             }
             Err(_) => -1,
         };
-        let lines = match outcome {
+        let mut lines = match outcome {
             Said::Stopped(v) => return (Some(v), said, code),
             Said::Lines(l) => l,
         };
@@ -441,7 +449,8 @@ impl Rules {
         }
         if lines[0] == "VALID" {
             if lines.last().map(|x| x.as_str()) == Some("END") {
-                return (Some(Verdict::valid(lines[1..].to_vec())), said, code);
+                lines.remove(0); // moved, not copied
+                return (Some(Verdict::valid(lines)), said, code);
             }
             return (Some(Verdict::no("CANTTELL", "the program's answer was cut short")), said, code);
         }

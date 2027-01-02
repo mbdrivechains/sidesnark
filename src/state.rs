@@ -8,7 +8,6 @@
 //!   only pause the vote, never move it.
 use crate::util::{hex, sha, H32};
 use std::collections::HashSet;
-use std::io::Write;
 
 pub trait States {
     /// what a block's record holds for this state; the state itself is safe on disk first
@@ -59,15 +58,9 @@ impl States for OnDisk {
         if self.get(&d).is_some() {
             return Ok(d.to_vec());
         }
-        let t = format!("{}.tmp", p);
-        let w = || -> std::io::Result<()> {
-            std::fs::create_dir_all(&self.dir)?;
-            let mut o = std::fs::File::create(&t)?;
-            o.write_all(state)?;
-            o.sync_all()?;
-            std::fs::rename(&t, &p)
-        };
-        w().map_err(|e| format!("can't keep a state on disk: {}", e))?;
+        std::fs::create_dir_all(&self.dir)
+            .and_then(|_| crate::util::durable_write(&p, state))
+            .map_err(|e| format!("can't keep a state on disk: {}", e))?;
         Ok(d.to_vec())
     }
     fn get(&self, kept: &[u8]) -> Option<Vec<u8>> {
@@ -86,15 +79,26 @@ impl States for OnDisk {
     fn genesis(&self) -> Vec<u8> {
         sha(b"").to_vec()
     }
-    /// only files this store would have written: 64 hex digits, with or without .tmp
+    /// only files this store would have written: 64 hex digits, alone or with a temporary name's ending (`.tmp`, or durable_write's
+    /// `.tmp<pid>.<n>.<nanos>`, which a crash mid-write leaves behind)
     fn prune(&self, keep: &HashSet<Vec<u8>>) {
         let Ok(rd) = std::fs::read_dir(&self.dir) else { return };
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().to_string();
-            let (stem, tmp) = match n.strip_suffix(".tmp") {
-                Some(s) => (s.to_string(), true),
-                None => (n.clone(), false),
+            let (stem, rest) = match n.split_once('.') {
+                Some((a, b)) => (a.to_string(), Some(b.to_string())),
+                None => (n.clone(), None),
             };
+            let tmp = match rest.as_deref() {
+                None => false,
+                Some(r) => match r.strip_prefix("tmp") {
+                    Some(t) => t.is_empty() || (t.split('.').count() == 3 && t.split('.').all(|x| !x.is_empty() && x.bytes().all(|c| c.is_ascii_digit()))),
+                    None => continue,
+                },
+            };
+            if rest.is_some() && !tmp {
+                continue;
+            }
             let ours = stem.len() == 64 && stem.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
             if !ours {
                 continue;
@@ -150,5 +154,28 @@ mod tests {
         let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
         left.sort();
         assert_eq!(left, vec![hex(&k), "notes".to_string()]);
+    }
+    #[test]
+    fn a_write_a_crash_left_half_done_is_pruned() {
+        let dir = format!("{}/states", crate::tests::tmpdir());
+        let s = OnDisk { dir: dir.clone(), most: 100 };
+        let k = s.keep(b"coins").unwrap();
+        let h = hex(&k);
+        // durable_write's own temporary names, as a crash leaves them, and some that only look like them
+        for n in [format!("{}.tmp4242.7.1767225600000000000", h), format!("{}.tmp1.0.5", h), format!("{}.tmp", h)] {
+            std::fs::write(format!("{}/{}", dir, n), b"half").unwrap();
+        }
+        let theirs = [format!("{}.tmpx.0.5", h), format!("{}.tmp1.0", h), format!("{}.bak", h), format!("{}.tmp1.2.3.4", h), "notes.tmp1.2.3".to_string()];
+        for n in &theirs {
+            std::fs::write(format!("{}/{}", dir, n), b"mine").unwrap();
+        }
+        s.prune(&[k.clone()].into_iter().collect());
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        left.sort();
+        let mut want: Vec<String> = theirs.to_vec();
+        want.push(h.clone());
+        want.sort();
+        assert_eq!(left, want, "only the store's own temporary files go; the kept state and anything else stay");
+        assert_eq!(s.get(&k).unwrap(), b"coins");
     }
 }

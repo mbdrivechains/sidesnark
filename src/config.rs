@@ -244,7 +244,13 @@ pub fn per_chain(c: &Value) -> Result<(Vec<Value>, bool), Stop> {
         Value::Obj(kv) => kv.iter().filter(|(k, _)| k != "chains").cloned().collect(),
         _ => return Err(Stop("settings: not an object".into())),
     };
-    let norm = |d: &str| d.trim_end_matches('/').to_string();
+    // a plain form: "/d/./9", "/d//9" and "/d/9/" are all "/d/9", and a relative path is taken from the folder it starts in. Two
+    // paths to one folder by a link are caught at start, by what they are on disk (main.rs)
+    let norm = |d: &str| {
+        let p = std::path::Path::new(d);
+        let whole = if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir().map(|c| c.join(p)).unwrap_or_else(|_| p.to_path_buf()) };
+        whole.components().collect::<std::path::PathBuf>().to_string_lossy().trim_end_matches('/').to_string()
+    };
     let (mut out, mut slots, mut dirs) = (vec![], vec![], vec![norm(&top)]);
     for (i, e) in list.iter().enumerate() {
         let n = i + 1;

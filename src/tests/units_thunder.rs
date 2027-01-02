@@ -247,7 +247,7 @@ fn zero_input_bundles() {
     // live(): the ID must be the transaction's hash, the heights in order, the status known
     let t = hex(&tx);
     let id = disp(&sha2(&tx));
-    assert_eq!(live("voting", 2, 3, &id, &t, 3).unwrap(), Live { status: "voting".into(), made: 2, since: 3, m6id: sha2(&tx), tx: tx.clone() });
+    assert_eq!(live("voting", 2, 3, &id, &t, 3).unwrap(), Live { status: "voting".into(), made: 2, since: 3, m6id: sha2(&tx), tx: tx.clone().into() });
     assert!(live("voting", 2, 3, &hex(&sha2(&tx)), &t, 3).is_err(), "the ID shown in display order");
     assert!(live("paid", 2, 3, &id, &t, 3).is_err());
     assert!(live("voting", 3, 2, &id, &t, 3).is_err());
@@ -738,5 +738,56 @@ fn second_opinion_settings() {
     match Checker::new(cfg, Box::new(Enf(w.e.clone())), Box::new(R { s: w.s.clone() }), true) {
         Err(Fail::Stop(m)) => assert!(m.contains("only for a chain whose header names no bundle"), "{}", m),
         _ => panic!("started"),
+    }
+}
+
+/// Known mode acks by ID a valid bundle someone else listed first, and Thunder's own nodes list every bundle of its: so
+/// known mode now votes Thunder's bundles by ID, as ack mode does. Its want comes from decide alone, which has none without a second
+/// opinion that agrees (must-never 9): then no ack, whoever listed the bundle.
+#[test]
+fn known_mode_acks_a_thunder_bundle_only_with_a_second_opinion_that_agrees() {
+    for (case, second, agree) in [("no second opinion", false, false), ("the second opinion disagrees", true, false), ("the second opinion agrees", true, true)] {
+        let mut tw = TW::new();
+        tw.w.cfg.known = true;
+        tw.w.cfg.template_addr = Some("127.0.0.1:1".into());
+        let mut c = if second {
+            let (c, say) = tw.with_second();
+            if !agree {
+                *say.borrow_mut() = Some(Box::new(|mut l: Vec<String>| {
+                    l[2] = "bundles 0".into();
+                    l.remove(3);
+                    Verdict::valid(l)
+                }));
+            }
+            c
+        } else {
+            tw.w.checker()
+        };
+        c.known.as_mut().unwrap().templates = Box::new(Enf(tw.w.e.clone()));
+        let a = tw.blk(tw.g(), &[("voting", 1, 1, "a")], true);
+        tw.run(&mut c, a, 3);
+        {
+            let mut e = tw.w.e.borrow_mut();
+            e.policy = crate::known::KNOWN.into();
+            e.props = vec![hex(&m6t("a"))];
+        }
+        {
+            let k = c.known.as_mut().unwrap();
+            k.up = true;
+            k.rec.down = None;
+        }
+        let (want, why) = look(&mut c, &tw.w);
+        for _ in 0..3 {
+            let _ = c.known_vote(want, None);
+        }
+        let acks = tw.w.e.borrow().acks.clone();
+        if agree {
+            assert_eq!(want, Some(m6t("a")), "{}: {}", case, why);
+            assert_eq!(acks, vec![hex(&m6t("a"))], "{}: acked by ID", case);
+        } else {
+            assert_eq!(want, None, "{}: {}", case, why);
+            assert!(acks.is_empty(), "{}: no ack without agreement: {:?}", case, acks);
+        }
+        assert!(tw.w.e.borrow().proposed.is_empty(), "{}: nothing handed over for Thunder", case);
     }
 }

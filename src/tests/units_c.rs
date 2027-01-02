@@ -104,9 +104,21 @@ fn edited_with_a_correct_checksum() {
             None
         })),
         ("bundle", Box::new(|j| {
+            // the one copy in "txs", under its old key
+            let t = at(j, "txs");
+            let Value::Obj(kv) = t else { panic!("txs") };
+            let tx = text_of(&kv[0].1);
+            kv[0].1 = s(&format!("{}{}", &tx[..tx.len() - 10], "00".repeat(5)));
+            None
+        })),
+        ("bundle, held whole as an older record does", Box::new(|j| {
+            let tx = {
+                let Value::Obj(kv) = at(j, "txs") else { panic!("txs") };
+                text_of(&kv[0].1)
+            };
             let b = blocks(j).iter_mut().find(|x| x.as_arr().unwrap()[3] != Value::Null).unwrap();
             let bu = &mut arr_mut(b)[3];
-            let tx = text_of(bu.get("tx").unwrap());
+            del(bu, "txref");
             set(bu, "tx", s(&format!("{}{}", &tx[..tx.len() - 10], "00".repeat(5))));
             None
         })),

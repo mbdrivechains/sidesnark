@@ -278,6 +278,12 @@ pub fn strip_inputs(tx: &[u8]) -> Result<Vec<u8>, String> {
 /// and inputs marks, then the payments), so its "no inputs" byte can't be followed by the 1 that would make it read as a
 /// transaction with witness data.
 pub fn zero_inputs(tx: &[u8]) -> Result<(), String> {
+    zero_inputs_in(tx, true)
+}
+
+/// ext: whether to look for the extended form. The look is made once: the copy it reads is never looked at again, so a rules program's
+/// answer can't make this recurse (a stack overflow would end the whole program before it clears any vote)
+fn zero_inputs_in(tx: &[u8], ext: bool) -> Result<(), String> {
     let short = || "a bundle cut short".to_string();
     let cs = |i: &mut usize| -> Result<u64, String> {
         let n = *tx.get(*i).ok_or_else(short)?;
@@ -305,7 +311,7 @@ pub fn zero_inputs(tx: &[u8]) -> Result<(), String> {
     if n < 2 {
         // the extended form (a marker and flag after the version), which rust-bitcoin writes for a transaction with no inputs: its hash
         // isn't the ID, so it is refused, but by name
-        if tx.get(5) == Some(&1) && tx.len() > 6 && zero_inputs(&[&tx[..4], &tx[6..]].concat()).is_ok() {
+        if ext && tx.get(5) == Some(&1) && tx.len() > 6 && zero_inputs_in(&[&tx[..4], &tx[6..]].concat(), false).is_ok() {
             return Err("a bundle in the extended form (a marker and flag after the version): send the plain form, which its ID hashes".into());
         }
         return Err("a Thunder bundle has at least two outputs".into());
@@ -326,6 +332,19 @@ mod tests {
     use super::*;
     use crate::json::parse;
     pub const FMT: &str = r#"{"slot": 130, "name": "sim", "genesis": "1111111111111111111111111111111111111111111111111111111111111111", "header": ["version", "prev", "merkle", "time", "bundle", "l1"], "commitment": {"hash": "sha256d", "tag": "sim", "fields": ["version", "prev", "merkle", "bundle"]}}"#;
+    #[test]
+    fn extended_form_probe_never_recurses() {
+        // version, then '0001' repeated: each strip of marker and flag leaves another; once recursive, this overflowed the stack
+        let mut tx = vec![2, 0, 0, 0];
+        for _ in 0..200_000 {
+            tx.extend_from_slice(&[0, 1]);
+        }
+        tx.extend_from_slice(&[0, 0]);
+        let t = std::time::Instant::now();
+        assert!(zero_inputs(&tx).is_err());
+        assert!(t.elapsed().as_secs_f64() < 5.0);
+    }
+
     #[test]
     fn reads_freebanks_kind() {
         let f = Format::new(&parse(FMT).unwrap()).unwrap();

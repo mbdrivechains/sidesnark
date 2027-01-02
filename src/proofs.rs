@@ -19,7 +19,6 @@ use crate::json::{self, int, obj, s, Value};
 use crate::mmr::Mmr;
 use crate::rules::{platform_ok, Rules, RulesCfg, Verdict};
 use crate::util::{hex, sha, wall};
-use std::io::Write;
 
 /// the most bytes of proof read from a source, unless the settings say "max_bytes". A larger one isn't read, and counts as missing
 pub const MAX_PROOF: usize = 8 << 20;
@@ -240,14 +239,7 @@ impl Record {
     /// written whole: a temporary file, synced, then renamed over the old one
     pub fn save(&self) -> Result<(), String> {
         let j = json::dump(&obj(vec![("systems", Value::Arr(self.all.iter().map(|c| c.json()).collect()))]));
-        let t = format!("{}.tmp", self.path);
-        let w = || -> std::io::Result<()> {
-            let mut o = std::fs::File::create(&t)?;
-            o.write_all(j.as_bytes())?;
-            o.sync_all()?;
-            std::fs::rename(&t, &self.path)
-        };
-        w().map_err(|e| e.to_string())
+        crate::util::durable_write(&self.path, j.as_bytes()).map_err(|e| e.to_string())
     }
     /// this pin's record; a new one starts now if there is none (bool: it is new)
     pub fn at(&mut self, name: &str, sha256: &str, pins: &str) -> (&mut Counts, bool) {

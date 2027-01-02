@@ -229,3 +229,75 @@ mod tests {
         assert_eq!(sl(b"abc", 5, 10), b"");
     }
 }
+
+/// What a crash or a kill mid-write leaves of durable_write: `<name>.tmp<pid>.<n>.<nanos>`, for these names in this folder only, and
+/// only plain files. A writer still running keeps its own (the watchdog writes the known and guard records too).
+pub fn remove_leftovers(dir: &str, names: &[&str]) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let me = std::process::id().to_string();
+    for e in rd.flatten() {
+        let n = e.file_name().to_string_lossy().to_string();
+        for name in names {
+            let Some(t) = n.strip_prefix(&format!("{}.tmp", name)) else { continue };
+            let p: Vec<&str> = t.split('.').collect();
+            if p.len() != 3 || !p.iter().all(|x| !x.is_empty() && x.bytes().all(|c| c.is_ascii_digit())) {
+                continue;
+            }
+            if p[0] != me && std::path::Path::new(&format!("/proc/{}", p[0])).exists() {
+                continue;
+            }
+            if e.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
+/// Write a file so that a crash or a power loss leaves the old one or the new one whole, never a mix: a temporary file of this write's
+/// own (a name no other write uses, in this process or another, opened only if new), synced, renamed over the old one, then the folder
+/// synced so the rename itself survives. Records are written "before the enforcer is changed", which counts only once this returns.
+pub fn durable_write(path: &str, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let mut tries = 0;
+    let (t, mut o) = loop {
+        let t = format!("{}.tmp{}.{}.{}", path, std::process::id(), N.fetch_add(1, Ordering::SeqCst), nanos);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&t) {
+            Ok(o) => break (t, o),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 8 => tries += 1,
+            Err(e) => return Err(e),
+        }
+    };
+    let r = (|| -> std::io::Result<()> {
+        o.write_all(data)?;
+        o.flush()?;
+        o.sync_all()?;
+        std::fs::rename(&t, path)
+    })();
+    if r.is_err() {
+        let _ = std::fs::remove_file(&t);
+    }
+    r?;
+    sync_dir_of(path)
+}
+
+/// Remove a file so the removal survives a power loss: the folder synced after. A file already gone is no error.
+pub fn durable_remove(path: &str) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    sync_dir_of(path)
+}
+
+/// sync the folder a file is in, so a rename or removal in it is on disk
+pub fn sync_dir_of(path: &str) -> std::io::Result<()> {
+    let p = std::path::Path::new(path);
+    let d = match p.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    std::fs::File::open(d)?.sync_all()
+}

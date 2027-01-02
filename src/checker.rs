@@ -22,7 +22,7 @@ use crate::util::{clock_text, disp, hex, monotonic, raw, round3, sha, sha2, unhe
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Held around each call that changes a vote. A stop sets STOPPING, then takes it and never gives it back, so no vote can follow the
 /// clearing. It is never held over anything else, so a stop waits for one enforcer call at most.
@@ -54,7 +54,8 @@ pub struct Bundle {
     pub status: String,
     pub height: i64,
     pub n: i64,
-    pub tx: Vec<u8>,
+    /// shared by every block that carries the same bundle: one copy in memory, one in the record
+    pub tx: Arc<Vec<u8>>,
 }
 
 /// One of a Thunder-kind chain's live bundles after a block, as its rules program reported it. Heights are the checker's (Thunder's
@@ -66,7 +67,8 @@ pub struct Live {
     pub made: i64,
     pub since: i64,
     pub m6id: H32,
-    pub tx: Vec<u8>,
+    /// shared with the parent's copy while the bundle lives
+    pub tx: Arc<Vec<u8>>,
 }
 
 #[derive(Clone, Debug)]
@@ -91,6 +93,8 @@ impl PartialEq for Block {
 }
 
 pub const PARENT: &str = "its parent isn't a checked block";
+/// failed cycles in a row after which a stage that works no longer beats: only a cycle that runs to its end does
+pub const FAILED_BEATS: u32 = 3;
 // the takeover guard
 // A proposal for a slot in use activates with more than so many acks within so many blocks after its M1. The enforcer reports its own
 // (GetChainInfo); without them, its numbers in enforcer ecash-mainnet-4's lib/types.rs: eCash mainnet (ECX_MAINNET, :77-81) and every other
@@ -188,12 +192,7 @@ pub fn read_guard(dir: &str) -> Result<Option<Taken>, String> {
 pub fn write_guard(dir: &str, g: &Taken) -> std::io::Result<()> {
     let f = format!("{}/guard", dir);
     let added = Value::Arr(g.added.iter().map(|(n, h)| Value::Arr(vec![int(*n), s(h)])).collect());
-    let t = format!("{}.tmp{}", f, std::process::id());
-    let mut o = std::fs::File::create(&t)?;
-    o.write_all(json::dump(&obj(vec![("pool", s(&g.pool)), ("added", added)])).as_bytes())?;
-    o.flush()?;
-    o.sync_all()?;
-    std::fs::rename(&t, &f)
+    crate::util::durable_write(&f, json::dump(&obj(vec![("pool", s(&g.pool)), ("added", added)])).as_bytes())
 }
 
 /// The watchdog's part of the guard. The checker is dead, and an enforcer at ALL
@@ -281,6 +280,9 @@ fn short(p: &str) -> &str {
     }
 }
 pub const WINDOW: usize = 12096; // eCash blocks: a bundle not paid by then has failed
+/// Blocks kept whole below the tip. A sidechain block takes an eCash block of its own, so these span at least a bundle's
+/// whole window and a day more: a bundle still pending is named by kept blocks, and a branch from below them is none it follows.
+pub const KEEP: i64 = WINDOW as i64 + 144;
 
 pub type Fetch = Box<dyn FnMut(&str, &str, usize) -> Option<Vec<u8>>>;
 pub type Sync = Box<dyn FnMut(&mut Ecash) -> Result<usize, CallFailed>>;
@@ -326,6 +328,9 @@ pub struct Checker {
     pub again: HashMap<(String, String), (f64, f64, Option<String>)>, // (eCash block, source) that settled nothing -> (when to ask again, the wait, why)
     pub unchecked: HashSet<H32>,            // record blocks whose eCash block the enforcer didn't know yet
     pub holders: BTreeMap<i64, String>,     // who holds each slot the guard watches: an active sidechain's description and height
+    /// who held this chain's slot when it was first seen (`<dir>/holder`, kept apart from the record as the eCash top is): a later
+    /// holder is a takeover that went through, and this chain halts (holder_check)
+    pub holder: Option<String>,
     pub watch: Vec<i64>,                    // the slots the takeover guard watches: its own, or every chain's in a program of several
     pub tag: String,                        // in a program of several chains, "slot N: " before each line it says; empty otherwise
     pub taken: Option<Taken>,               // what the takeover guard changed in the enforcer, kept on disk while it lasts
@@ -333,6 +338,17 @@ pub struct Checker {
     pub guard_trouble: Option<String>,      // why the takeover guard's last call failed, until one works again
     pub known: Option<crate::known::Known>, // known mode's state (known.rs), None in ack mode
     pub in_doubt: Option<String>,           // why deciding was in doubt this cycle: known mode goes down on it
+    /// the last cycle ran to its end. Until one does again, no heartbeat: a cycle that keeps failing after the judging must let the
+    /// watchdog clear, not keep it quiet with beats from the judging (main.rs, group.rs)
+    pub ok: bool,
+    /// cycles in a row that failed. After a failure, a chain's judging that works still beats (several chains' catch-up would otherwise
+    /// reach the watchdog while healthy), but only for FAILED_BEATS cycles: one that keeps failing later must let the watchdog clear
+    pub fails: u32,
+    /// this cycle, some chain's judging worked: only a cycle that fails after that counts in `fails` (one that fails before, while the
+    /// enforcer is down say, doesn't use up the beats its catch-up needs)
+    pub judged: bool,
+    /// the sidechain switched branch: a doubt until a cycle that saw it ends
+    pub switched: Option<String>,
     /// the proof slot (proofs.rs): the proof systems, run in "both" and "proof first"; none in "re-run"
     pub systems: Vec<System>,
     /// proof first: blocks taken on a proof and not yet re-run, oldest re-run first. Neither they nor what is built on them go in the
@@ -347,6 +363,15 @@ pub struct Checker {
     pub fetch_fn: Option<Fetch>,
     pub sync_fn: Option<Sync>,
     pub window: usize,
+    /// how many blocks below the tip it keeps whole: a little more than eCash's bundle window, so every bundle still pending
+    /// is named by kept blocks. Below them one base block, and every header in a file of its own (`<dir>/headers`)
+    pub keep: i64,
+    /// the block just below the kept ones, stripped of its header and its parent: None until the chain outgrows `keep`
+    pub base: Option<H32>,
+    /// bytes of `<dir>/headers` that belong to the base: any after them are left from a save that didn't finish, and go
+    trunk_len: u64,
+    /// the checksum of the record it last wrote, so an unchanged record isn't written again
+    saved: Option<H32>,
     pub heard: Option<Vec<(String, String)>>,
     pub quiet: bool,
 }
@@ -366,6 +391,23 @@ pub struct Proven {
 /// for FreeBank's kind with a header that names its bundle only (format.rs Kind, an allow-list). A Thunder bundle must be proposed
 /// (M3) as Thunder's own nodes do. Known mode
 /// runs on for such a chain, as the guard against strangers' bundles that hands nothing over (known.rs, refuses_hand_over).
+/// A block from a folder source: a plain file only, opened without waiting (a FIFO or a device named like a block would otherwise hold
+/// the one thread that also beats, and the watchdog would clear every chain), then checked as a plain file on the open handle, so a
+/// name switched after a look can't slip past. At most cap + 1 bytes are read. A hung network mount can still stall a read: keep block
+/// folders on local disks (OPERATIONS).
+pub fn read_plain_file(path: &str, cap: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    const O_NONBLOCK: i32 = 0o4000;
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(path).ok()?;
+    if !f.metadata().ok()?.file_type().is_file() {
+        return None;
+    }
+    let mut b = vec![];
+    f.take(cap as u64 + 1).read_to_end(&mut b).ok()?;
+    Some(b)
+}
+
 pub fn propose_stop(cfg: &Cfg, f: &Format) -> Option<String> {
     if cfg.known || !cfg.propose || (f.kind == Kind::FreeBank && f.header_names_bundle) {
         return None;
@@ -485,6 +527,7 @@ impl Checker {
             again: HashMap::new(),
             unchecked: HashSet::new(),
             holders: BTreeMap::new(),
+            holder: None,
             watch: vec![],
             tag: String::new(),
             taken: None,
@@ -492,6 +535,10 @@ impl Checker {
             guard_trouble: None,
             known: None,
             in_doubt: None,
+            ok: true,
+            fails: 0,
+            judged: false,
+            switched: None,
             systems,
             proven: HashMap::new(),
             precord,
@@ -500,12 +547,21 @@ impl Checker {
             fetch_fn: None,
             sync_fn: None,
             window: WINDOW,
+            keep: KEEP,
+            base: None,
+            trunk_len: 0,
+            saved: None,
             heard: None,
             quiet: false,
             cfg,
         };
         c.watch = vec![c.slot];
         c.clean();
+        // what a crash mid-write left of its own files (the states folder's are pruned with the states)
+        crate::util::remove_leftovers(&c.dir, &["state", "ecash_top", "holder", "proofs.json"]);
+        crate::util::remove_leftovers(&c.cfg.gdir, &["known", "guard"]);
+        c.load_top()?;
+        c.load_holder()?;
         if !rebuild {
             c.load()?;
         }
@@ -540,6 +596,8 @@ impl Checker {
         self.again.clear();
         self.unchecked.clear();
         self.proven.clear();
+        self.base = None;
+        self.trunk_len = 0; // the next cut writes the headers file afresh
     }
 
     /// follow eCash through the enforcer (or a stand-in, in tests)
@@ -580,13 +638,27 @@ impl Checker {
     }
 
     fn add_block(&mut self, h: H32, mut b: Block) {
+        // a bundle carried on from the parent shares the parent's copy: one copy a bundle, not one a block
+        if let Some(p) = b.parent.and_then(|p| self.blocks.get(&p)) {
+            if let (Some(x), Some(y)) = (b.bundle.as_mut(), p.bundle.as_ref()) {
+                if x.tx == y.tx {
+                    x.tx = y.tx.clone();
+                }
+            }
+            for x in b.bundles.iter_mut() {
+                if let Some(y) = p.bundles.iter().find(|y| y.m6id == x.m6id && y.tx == x.tx) {
+                    x.tx = y.tx.clone();
+                }
+            }
+        }
         self.seq += 1;
         b.seq = self.seq;
         self.blocks.insert(h, b);
     }
 
     // ---- what it remembers. Anything wrong with the file means starting again from the empty ledger, never trusting it.
-    pub fn save(&self) -> Result<(), Fail> {
+    pub fn save(&mut self) -> Result<(), Fail> {
+        self.cut()?;
         let mut bs: Vec<(&H32, &Block)> = self.blocks.iter().filter(|(_, b)| b.header.is_some()).collect();
         bs.sort_by_key(|(_, b)| (b.height, b.seq));
         if !self.proven.is_empty() {
@@ -599,45 +671,236 @@ impl Checker {
             }
             bs.retain(|(h, _)| !skip.contains(*h));
         }
-        let blocks: Vec<Value> = bs
-            .iter()
-            .map(|(h, b)| {
-                if self.f.kind == Kind::Thunder {
-                    // Thunder's kind: its live bundles, then its eCash block, which its header doesn't name
-                    let live = b.bundles.iter().map(|u| obj(vec![("status", s(&u.status)), ("made", int(u.made)), ("since", int(u.since)), ("m6id", s(&disp(&u.m6id))), ("tx", s(&hex(&u.tx)))]));
-                    return Value::Arr(vec![s(&disp(*h)), s(&hex(b.header.as_ref().unwrap())), s(&hex(&b.state)), Value::Arr(live.collect()), b.l1.as_ref().map(|m| s(m)).unwrap_or(Value::Null)]);
-                }
-                Value::Arr(vec![
-                    s(&disp(*h)),
-                    s(&hex(b.header.as_ref().unwrap())),
-                    s(&hex(&b.state)),
-                    match &b.bundle {
-                        None => Value::Null,
-                        Some(u) => obj(vec![("status", s(&u.status)), ("height", int(u.height)), ("n", int(u.n)), ("tx", s(&hex(&u.tx)))]),
-                    },
-                ])
-            })
-            .collect();
-        let top = Value::Arr(vec![int(self.eca.top.0), self.eca.top.1.as_ref().map(|x| s(x)).unwrap_or(Value::Null)]);
-        let j = json::dump(&obj(vec![
-            ("slot", int(self.slot)),
-            ("blocks", Value::Arr(blocks)),
-            ("program", s(&self.pins())),
-            ("ecash_top", top),
-        ]));
-        let t = format!("{}/state.tmp", self.dir);
-        let w = || -> std::io::Result<()> {
-            let mut o = std::fs::File::create(&t)?;
-            o.write_all(hex(&sha(j.as_bytes())).as_bytes())?;
-            o.write_all(b"\n")?;
-            o.write_all(j.as_bytes())?;
-            o.flush()?;
-            o.sync_all()?;
-            std::fs::rename(&t, format!("{}/state", self.dir))
+        // each bundle once, by its hash: blocks name it. A copy shared in memory is hashed once
+        let (mut txs, mut keyed): (Vec<(String, Value)>, HashMap<usize, String>) = (vec![], HashMap::new());
+        let mut key = |t: &Arc<Vec<u8>>| -> String {
+            if let Some(k) = keyed.get(&(Arc::as_ptr(t) as usize)) {
+                return k.clone();
+            }
+            let k = hex(&sha(t));
+            if !txs.iter().any(|(x, _)| *x == k) {
+                txs.push((k.clone(), s(&hex(t))));
+            }
+            keyed.insert(Arc::as_ptr(t) as usize, k.clone());
+            k
         };
-        w().map_err(|e| Fail::Crash(format!("can't save its record: {}", e)))?;
+        let mut blocks: Vec<Value> = vec![];
+        for (h, b) in &bs {
+            let (hd, st) = (s(&hex(b.header.as_ref().unwrap())), s(&hex(&b.state)));
+            blocks.push(if self.f.kind == Kind::Thunder {
+                // Thunder's kind: its live bundles, then its eCash block, which its header doesn't name
+                Value::Arr(vec![s(&disp(*h)), hd, st, self.lives(b, &mut key), b.l1.as_ref().map(|m| s(m)).unwrap_or(Value::Null)])
+            } else {
+                Value::Arr(vec![s(&disp(*h)), hd, st, self.one(b, &mut key)])
+            });
+        }
+        let mut top_keys = vec![("slot", int(self.slot)), ("blocks", Value::Arr(blocks))];
+        // the base: [height, hash, eCash block, state, its bundle (FreeBank's kind) or live bundles (Thunder's)]; its header and
+        // every one below it are in <dir>/headers
+        if let Some(bb) = self.base.and_then(|x| self.blocks.get(&x).map(|b| (x, b))) {
+            let (x, b) = bb;
+            let bu = if self.f.kind == Kind::Thunder { self.lives(b, &mut key) } else { self.one(b, &mut key) };
+            top_keys.push(("base", Value::Arr(vec![int(b.height), s(&disp(&x)), b.l1.as_ref().map(|m| s(m)).unwrap_or(Value::Null), s(&hex(&b.state)), bu])));
+        }
+        let top = Value::Arr(vec![int(self.eca.top.0), self.eca.top.1.as_ref().map(|x| s(x)).unwrap_or(Value::Null)]);
+        top_keys.push(("txs", Value::Obj(txs)));
+        top_keys.push(("program", s(&self.pins())));
+        top_keys.push(("ecash_top", top));
+        let j = json::dump(&obj(top_keys));
+        let sum = sha(j.as_bytes());
+        if self.saved == Some(sum) {
+            self.prune();
+            return Ok(()); // nothing changed since the last write
+        }
+        let mut d = hex(&sum).into_bytes();
+        d.push(b'\n');
+        d.extend_from_slice(j.as_bytes());
+        crate::util::durable_write(&format!("{}/state", self.dir), &d).map_err(|e| Fail::Crash(format!("can't save its record: {}", e)))?;
+        // the eCash top on its own too: a new pin, a damaged record or --rebuild drops the record, never the top it guards
+        let tt = format!("{} {}", self.eca.top.0, self.eca.top.1.as_deref().unwrap_or("-"));
+        crate::util::durable_write(&format!("{}/ecash_top", self.dir), tt.as_bytes()).map_err(|e| Fail::Crash(format!("can't save its eCash top: {}", e)))?;
+        self.saved = Some(sum);
         self.prune();
         Ok(())
+    }
+
+    /// a FreeBank-kind block's bundle, as the record holds it: its transaction by key
+    fn one(&self, b: &Block, key: &mut dyn FnMut(&Arc<Vec<u8>>) -> String) -> Value {
+        match &b.bundle {
+            None => Value::Null,
+            Some(u) => obj(vec![("status", s(&u.status)), ("height", int(u.height)), ("n", int(u.n)), ("txref", s(&key(&u.tx)))]),
+        }
+    }
+
+    /// a Thunder-kind block's live bundles, as the record holds them: each transaction by key
+    fn lives(&self, b: &Block, key: &mut dyn FnMut(&Arc<Vec<u8>>) -> String) -> Value {
+        Value::Arr(
+            b.bundles
+                .iter()
+                .map(|u| obj(vec![("status", s(&u.status)), ("made", int(u.made)), ("since", int(u.since)), ("m6id", s(&disp(&u.m6id))), ("txref", s(&key(&u.tx)))]))
+                .collect(),
+        )
+    }
+
+    /// Keep `keep` blocks below the tip whole. The tip's ancestor just below them becomes the base: its header joins the
+    /// headers file, with every one between the old base and it, then it drops its header and parent. Blocks not built on it go:
+    /// they left the tip's chain more than `keep` blocks down. Nothing goes while a block taken on a proof waits for its re-run.
+    fn cut(&mut self) -> Result<(), Fail> {
+        if !self.proven.is_empty() || self.keep < 1 {
+            return Ok(());
+        }
+        let tip = self.tip();
+        let nb_height = self.blocks[&tip].height - self.keep - 1;
+        let old = self.base.unwrap_or(self.f.genesis);
+        let old_height = self.blocks.get(&old).map(|b| b.height).unwrap_or(0);
+        if nb_height <= old_height {
+            return Ok(());
+        }
+        let mut down: Vec<H32> = vec![];
+        let mut h = tip;
+        while h != old {
+            down.push(h);
+            match self.blocks.get(&h).and_then(|b| b.parent) {
+                Some(p) if self.blocks.contains_key(&p) => h = p,
+                _ => return Ok(()), // not built on the base: nothing is cut
+            }
+        }
+        down.reverse(); // down[i] is at height old_height + 1 + i
+        let i = (nb_height - old_height - 1) as usize;
+        let nb = down[i];
+        let hs: Vec<Vec<u8>> = down[..=i].iter().filter_map(|x| self.blocks[x].header.clone()).collect();
+        if hs.len() != i + 1 {
+            return Ok(());
+        }
+        self.add_headers(&hs)?; // first: a record that names the new base must find its headers
+        let mut kids: HashMap<H32, Vec<H32>> = HashMap::new();
+        for (x, b) in &self.blocks {
+            if let Some(p) = b.parent {
+                kids.entry(p).or_default().push(*x);
+            }
+        }
+        let mut keep: HashSet<H32> = HashSet::from([nb]);
+        let mut todo = vec![nb];
+        while let Some(x) = todo.pop() {
+            for k in kids.get(&x).into_iter().flatten() {
+                if keep.insert(*k) {
+                    todo.push(*k);
+                }
+            }
+        }
+        self.blocks.retain(|x, _| keep.contains(x));
+        let b = self.blocks.get_mut(&nb).unwrap();
+        b.parent = None;
+        b.header = None;
+        self.base = Some(nb);
+        self.unchecked.retain(|x| keep.contains(x));
+        Ok(())
+    }
+
+    /// the headers file: each header as its length (4 bytes, little-endian), then the header. Whatever followed the base's last
+    /// header (a cut whose record was never written) is cut off first
+    fn add_headers(&mut self, hs: &[Vec<u8>]) -> Result<(), Fail> {
+        use std::io::{Seek, SeekFrom};
+        let p = format!("{}/headers", self.dir);
+        let mut buf = vec![];
+        for h in hs {
+            buf.extend_from_slice(&(h.len() as u32).to_le_bytes());
+            buf.extend_from_slice(h);
+        }
+        let new = self.trunk_len == 0;
+        (|| -> std::io::Result<()> {
+            let mut f = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&p)?;
+            f.set_len(self.trunk_len)?;
+            f.seek(SeekFrom::Start(self.trunk_len))?;
+            f.write_all(&buf)?;
+            f.sync_all()?;
+            if new {
+                crate::util::sync_dir_of(&p)?;
+            }
+            Ok(())
+        })()
+        .map_err(|e| Fail::Crash(format!("can't save its headers: {}", e)))?;
+        self.trunk_len += buf.len() as u64;
+        Ok(())
+    }
+
+    /// The first `n` headers of the headers file, checked: each names the one before it as its parent, the first names the genesis,
+    /// the last is `last`'s. -> the headers and the bytes they take
+    fn read_headers(&self, n: i64, last: &H32) -> Result<(Vec<Vec<u8>>, u64), String> {
+        let d = std::fs::read(format!("{}/headers", self.dir)).map_err(|e| format!("can't read its headers: {}", e))?;
+        let (mut out, mut i): (Vec<Vec<u8>>, usize) = (vec![], 0);
+        let mut want = self.f.genesis;
+        while (out.len() as i64) < n {
+            let l = d.get(i..i + 4).ok_or("its headers are cut short")?;
+            let l = u32::from_le_bytes([l[0], l[1], l[2], l[3]]) as usize;
+            let h = d.get(i + 4..i + 4 + l).ok_or("its headers are cut short")?.to_vec();
+            let whole = if self.f.kind == Kind::Thunder { self.f.whole(&h) } else { h.len() == self.f.size };
+            if !whole || self.f.prev(&h) != Some(want) {
+                return Err("its headers don't link".into());
+            }
+            want = self.f.block_hash(&h);
+            i += 4 + l;
+            out.push(h);
+        }
+        if want != *last {
+            return Err("its headers don't end at its base".into());
+        }
+        Ok((out, i as u64))
+    }
+
+    /// the record's base: [height, hash, eCash block, state, bundle or live bundles], with its headers from the headers file
+    fn load_base(&mut self, v: &Value, txs: &HashMap<String, Arc<Vec<u8>>>) -> Result<(), String> {
+        let a = v.as_arr().filter(|a| a.len() == 5).ok_or("TypeError the base")?;
+        let height = a[0].as_int().filter(|&h| h >= 1).ok_or("ValueError the base's height")?;
+        let key: H32 = raw(a[1].as_str().ok_or("TypeError the base's hash")?)?.as_slice().try_into().map_err(|_| "ValueError the base's hash")?;
+        let m = a[2].as_str().filter(|m| is_hash(m)).ok_or("TypeError the base's eCash block")?.to_string();
+        let state = unhex(a[3].as_str().ok_or("TypeError the base's fingerprint")?)?;
+        if state.len() != self.state_len() {
+            return Err("the base's fingerprint is the wrong length".into());
+        }
+        let (bundle, bundles) = if self.f.kind == Kind::Thunder { (None, self.read_lives(&a[4], txs, height)?) } else { (self.read_one(&a[4], txs, height)?, vec![]) };
+        let (hs, len) = self.read_headers(height, &key)?;
+        let mut mmr = Mmr::default();
+        for h in &hs {
+            mmr = mmr.add(h);
+        }
+        self.blocks.remove(&self.f.genesis);
+        self.add_block(key, Block { parent: None, height, l1: Some(m), header: None, state, bundle, bundles, mmr, seq: 0 });
+        self.base = Some(key);
+        self.trunk_len = len;
+        Ok(())
+    }
+
+    /// a FreeBank-kind bundle from the record: its transaction by key (or, in an older record, whole)
+    fn read_one(&self, v: &Value, txs: &HashMap<String, Arc<Vec<u8>>>, height: i64) -> Result<Option<Bundle>, String> {
+        match v {
+            Value::Null => Ok(None),
+            b if b.is_obj() => {
+                let g = |k: &str| b.get(k).ok_or(format!("KeyError '{}'", k));
+                let st = g("status")?.as_str().ok_or("nonsense about the bundle")?.to_string();
+                let made = g("height")?.as_int().ok_or("ValueError a bundle height")?;
+                let n = g("n")?.as_int().ok_or("ValueError a bundle count")?;
+                Ok(Some(bundle_of(&st, made, n, tx_in(b, txs)?, height)?))
+            }
+            _ => Err("TypeError a bundle".into()),
+        }
+    }
+
+    /// a Thunder-kind block's live bundles from the record
+    fn read_lives(&self, v: &Value, txs: &HashMap<String, Arc<Vec<u8>>>, height: i64) -> Result<Vec<Live>, String> {
+        let mut bundles = vec![];
+        for b in v.as_arr().ok_or("TypeError the bundles")? {
+            let g = |k: &str| b.get(k).ok_or(format!("KeyError '{}'", k));
+            let st = g("status")?.as_str().ok_or("nonsense about a bundle")?;
+            let made = g("made")?.as_int().ok_or("ValueError a bundle height")?;
+            let since = g("since")?.as_int().ok_or("ValueError a bundle height")?;
+            let id = g("m6id")?.as_str().ok_or("TypeError a bundle ID")?;
+            bundles.push(live_of(st, made, since, id, tx_in(b, txs)?, height)?);
+        }
+        if !in_order(&bundles) {
+            return Err("bundles out of order".into());
+        }
+        Ok(bundles)
     }
 
     /// the pinned programs a record was made with: the rules program's hash, and the second opinion's after a + if there is one
@@ -664,6 +927,75 @@ impl Checker {
         self.states.prune(&keep);
     }
 
+    /// The highest eCash block it has seen, from its own small file (`<dir>/ecash_top`): kept apart from the record, so a new pin,
+    /// a damaged record or --rebuild, which drop the record, never drop the guard against an enforcer restored to an older chain. A
+    /// missing file is an older checker's folder, or a first start; one that can't be read ends the run, as the record does.
+    pub fn load_top(&mut self) -> Result<(), Fail> {
+        let t = match std::fs::read_to_string(format!("{}/ecash_top", self.dir)) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(Fail::Crash(format!("can't read its eCash top: {}", e))),
+        };
+        let mut w = t.split_whitespace();
+        let top = match (w.next().and_then(|n| n.parse::<i64>().ok()), w.next(), w.next()) {
+            (Some(n), Some("-"), None) => (n, None),
+            (Some(n), Some(h), None) if unhex(h).map(|b| b.len() == 32).unwrap_or(false) => (n, Some(h.to_string())),
+            _ => return Err(Fail::Crash(format!("its eCash top ({}/ecash_top) doesn't read: remove it only if the enforcer's chain is known to be right", self.dir))),
+        };
+        if top.0 > self.eca.top.0 {
+            self.eca.top = top;
+        }
+        Ok(())
+    }
+
+    /// Who held the slot when this chain's folder first saw it. A missing file is a first start or an older checker's folder: the next
+    /// guard read writes it. One that can't be read ends the run, as the record does.
+    pub fn load_holder(&mut self) -> Result<(), Fail> {
+        match std::fs::read_to_string(format!("{}/holder", self.dir)) {
+            Ok(t) if !t.trim().is_empty() && t.trim().len() <= 1024 && !t.trim().contains(char::is_whitespace) => {
+                self.holder = Some(t.trim().to_string());
+                Ok(())
+            }
+            Ok(_) => Err(Fail::Crash(format!("its slot's holder ({}/holder) doesn't read", self.dir))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(Fail::Crash(format!("can't read its slot's holder: {}", e))),
+        }
+    }
+
+    /// After the takeover guard's read: the sidechain now active in this chain's slot (its description hash and activation height),
+    /// None if the slot isn't active or the guard couldn't read. The first one seen is kept; another later (in this run or a later one) is
+    /// a takeover that went through. The data file, the rules program and the escrow's bundles then belong to another sidechain: this
+    /// chain halts, and abstains until a restart with a data file for the new one and its holder file removed.
+    pub fn holder_check(&mut self, now: Option<&String>) -> Result<(), Fail> {
+        let now = match now {
+            Some(n) => n,
+            None => return Ok(()),
+        };
+        match &self.holder {
+            Some(was) if was == now => Ok(()),
+            Some(was) => {
+                if self.halt.is_none() {
+                    let t = format!(
+                        "the sidechain in slot {} is not the one this chain's folder was made for (was {}, now {}): a takeover went through. {}. This chain abstains until a restart with a data file for the new sidechain and {}/holder removed",
+                        self.slot,
+                        was.chars().take(80).collect::<String>(),
+                        now.chars().take(80).collect::<String>(),
+                        INHERITS,
+                        self.dir
+                    );
+                    self.say("ALARM", &t, None);
+                    self.halt = Some(format!("the sidechain in slot {} changed (a takeover went through): this chain abstains until a restart", self.slot));
+                }
+                Ok(())
+            }
+            None => {
+                crate::util::durable_write(&format!("{}/holder", self.dir), now.as_bytes()).map_err(|e| Fail::Crash(format!("can't save its slot's holder: {}", e)))?;
+                self.holder = Some(now.clone());
+                Ok(())
+            }
+        }
+    }
+
     /// Only a missing record means "start afresh". One that can't be read ends the run, so the eCash top it guards is
     /// never lost quietly.
     pub fn load(&mut self) -> Result<(), Fail> {
@@ -672,6 +1004,7 @@ impl Checker {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(Fail::Crash(format!("can't read its record: {}", e))),
         };
+        let mut seen_top: Option<(i64, Option<String>)> = None;
         let parsed = (|| -> Result<(Value, (i64, Option<String>)), String> {
             let nl = d.iter().position(|&x| x == b'\n').ok_or("damaged")?;
             let (sum, j) = (&d[..nl], &d[nl + 1..]);
@@ -679,13 +1012,31 @@ impl Checker {
                 return Err("damaged".into());
             }
             let j = json::parse_bytes(j)?;
+            // the top first: a record made for another program (a new pin) still holds the highest eCash block this slot's
+            // checker saw, and it must outlive the record
+            let top = Self::record_top(&j)?;
+            if j.get("slot").and_then(int_of) == Some(self.slot) {
+                seen_top = Some(top.clone());
+            }
             if j.get("slot").and_then(int_of) != Some(self.slot) || j.get("program").and_then(|x| x.as_str()) != Some(&self.pins()) {
                 return Err("made for another program".into());
             }
             if j.get("slot").map(|x| !x.is_int()).unwrap_or(true) {
                 return Err("made for another program".into());
             }
-            // an older record has none
+            Ok((j, top))
+        })();
+        if let Some(t) = seen_top {
+            if t.0 > self.eca.top.0 {
+                self.eca.top = t;
+            }
+        }
+        self.load_record(parsed)
+    }
+
+    /// a record's eCash top, checked; an older record has none
+    fn record_top(j: &Value) -> Result<(i64, Option<String>), String> {
+        {
             let top = match j.get("ecash_top") {
                 None => (-1, None),
                 Some(t) => {
@@ -699,8 +1050,11 @@ impl Checker {
                     (n, h)
                 }
             };
-            Ok((j, top))
-        })();
+            Ok(top)
+        }
+    }
+
+    fn load_record(&mut self, parsed: Result<(Value, (i64, Option<String>)), String>) -> Result<(), Fail> {
         let (j, top) = match parsed {
             Ok(x) => x,
             Err(e) => {
@@ -719,10 +1073,28 @@ impl Checker {
         }
         let r = (|| -> Result<(), String> {
             let list = j.get("blocks").and_then(|x| x.as_arr()).ok_or("TypeError blocks")?;
+            // each bundle once, by the hash of its transaction; an older record has none, and its blocks hold theirs whole
+            let mut txs: HashMap<String, Arc<Vec<u8>>> = HashMap::new();
+            match j.get("txs") {
+                None => {}
+                Some(Value::Obj(kv)) => {
+                    for (k, v) in kv {
+                        let tx = unhex(v.as_str().ok_or("TypeError a bundle")?)?;
+                        if hex(&sha(&tx)) != *k {
+                            return Err("a bundle that doesn't match its key".into());
+                        }
+                        txs.insert(k.clone(), Arc::new(tx));
+                    }
+                }
+                Some(_) => return Err("TypeError txs".into()),
+            }
+            if let Some(b) = j.get("base") {
+                self.load_base(b, &txs)?;
+            }
             for x in list {
                 let x = x.as_arr().ok_or("TypeError a block")?;
                 if self.f.kind == Kind::Thunder {
-                    self.load_thunder(x)?;
+                    self.load_thunder(x, &txs)?;
                     continue;
                 }
                 if x.len() != 4 {
@@ -736,8 +1108,8 @@ impl Checker {
                 if header.len() != self.f.size || disp(&self.f.block_hash(&header)) != h {
                     return Err("a header doesn't match its hash".into());
                 }
-                if let Some(i) = self.eca.info.get(&m) {
-                    if i.commit.as_deref() != Some(&self.f.commitment(&header)[..]) {
+                if let (true, Some(i)) = (self.eca.pos.contains_key(&m), self.eca.info.get(&m)) {
+                    if i.commit.as_deref() != Some(&self.f.commitment(&header)[..]) || !self.timed(&header, i.time) {
                         return Err("a block eCash never committed to".into());
                     }
                 }
@@ -749,23 +1121,12 @@ impl Checker {
                 if state.len() != self.f.state_len {
                     return Err("a fingerprint of the wrong length".into());
                 }
-                let bu = match &x[3] {
-                    Value::Null => None,
-                    b if b.is_obj() => {
-                        let g = |k: &str| b.get(k).ok_or(format!("KeyError '{}'", k));
-                        let st = g("status")?.as_str().ok_or("nonsense about the bundle")?.to_string();
-                        let made = g("height")?.as_int().ok_or("ValueError a bundle height")?;
-                        let n = g("n")?.as_int().ok_or("ValueError a bundle count")?;
-                        let tx = g("tx")?.as_str().ok_or("TypeError a bundle")?.to_string();
-                        Some(bundle(&st, made, n, &tx, height)?)
-                    }
-                    _ => return Err("TypeError a bundle".into()),
-                };
+                let bu = self.read_one(&x[3], &txs, height)?;
                 let key = raw(h)?;
                 let key: H32 = key.as_slice().try_into().map_err(|_| "a header doesn't match its hash")?;
                 let mmr = self.blocks[&prev].mmr.add(&header);
                 self.add_block(key, Block { parent: Some(prev), height, l1: Some(m.clone()), header: Some(header), state, bundle: bu, bundles: vec![], mmr, seq: 0 });
-                if !self.eca.info.contains_key(&m) {
+                if !(self.eca.pos.contains_key(&m) && self.eca.info.contains_key(&m)) {
                     self.unchecked.insert(key);
                 }
             }
@@ -786,7 +1147,7 @@ impl Checker {
     }
 
     /// One block of a Thunder-kind record: [hash, header, state digest, live bundles, eCash block]
-    fn load_thunder(&mut self, x: &[Value]) -> Result<(), String> {
+    fn load_thunder(&mut self, x: &[Value], txs: &HashMap<String, Arc<Vec<u8>>>) -> Result<(), String> {
         if x.len() != 5 {
             return Err("ValueError a block of the wrong size".into());
         }
@@ -798,7 +1159,7 @@ impl Checker {
         }
         let prev = self.f.prev(&header).ok_or("KeyError a parent")?;
         let par = self.blocks.get(&prev).ok_or("KeyError a parent it doesn't have")?.clone();
-        if let Some(i) = self.eca.info.get(&m) {
+        if let (true, Some(i)) = (self.eca.pos.contains_key(&m), self.eca.info.get(&m)) {
             if i.commit.as_deref() != Some(&self.f.commitment(&header)[..]) || !self.placed(&header, &m) {
                 return Err("a block eCash never committed to".into());
             }
@@ -808,40 +1169,37 @@ impl Checker {
         if state.len() != self.state_len() {
             return Err("a fingerprint of the wrong length".into());
         }
-        let mut bundles = vec![];
-        for b in x[3].as_arr().ok_or("TypeError the bundles")? {
-            let g = |k: &str| b.get(k).ok_or(format!("KeyError '{}'", k));
-            let st = g("status")?.as_str().ok_or("nonsense about a bundle")?;
-            let made = g("made")?.as_int().ok_or("ValueError a bundle height")?;
-            let since = g("since")?.as_int().ok_or("ValueError a bundle height")?;
-            let id = g("m6id")?.as_str().ok_or("TypeError a bundle ID")?;
-            let tx = g("tx")?.as_str().ok_or("TypeError a bundle")?;
-            bundles.push(live(st, made, since, id, tx, height)?);
-        }
-        if !in_order(&bundles) {
-            return Err("bundles out of order".into());
-        }
+        let bundles = self.read_lives(&x[3], txs, height)?;
         let key = raw(h)?;
         let key: H32 = key.as_slice().try_into().map_err(|_| "a header doesn't match its hash")?;
         let mmr = par.mmr.add(&header);
         self.add_block(key, Block { parent: Some(prev), height, l1: Some(m.clone()), header: Some(header), state, bundle: None, bundles, mmr, seq: 0 });
-        if !self.eca.info.contains_key(&m) {
+        if !(self.eca.pos.contains_key(&m) && self.eca.info.contains_key(&m)) {
             self.unchecked.insert(key);
         }
         Ok(())
     }
 
-    /// Thunder's BMM rule: a header counts only in the eCash block right after the one it names (prev_main). True when that holds or
-    /// can't be checked here (the eCash block is unknown, or the first one this checker follows); always true for FreeBank's kind,
-    /// whose header names its own eCash block.
+    /// Thunder's BMM rule: a header counts only in the eCash block right after the one it names (prev_main). False when it can't be
+    /// checked here (the eCash block isn't on the chain it follows, or is eCash's first): callers check only blocks whose eCash block is
+    /// (load, recheck), so a block that can't be placed waits or fails, never passes. Always true for FreeBank's kind, whose header names
+    /// its own eCash block.
     pub fn placed(&self, header: &[u8], m: &str) -> bool {
         if self.f.kind != Kind::Thunder {
             return true;
         }
         match self.eca.pos.get(m) {
             Some(&p) if p >= 1 => self.f.prev_main(header).as_deref() == Some(self.eca.chain[p - 1].as_str()),
-            _ => true,
+            _ => false,
         }
+    }
+
+    /// FreeBank's kind: the header's time is its eCash block's, as ask() checks; Thunder's header has no time
+    fn timed(&self, header: &[u8], time: i64) -> bool {
+        if self.f.kind == Kind::Thunder {
+            return true;
+        }
+        u32::from_le_bytes(self.f.get(header, "time").try_into().unwrap_or([0; 4])) as i64 == time
     }
 
     // ---- following the sidechain
@@ -884,9 +1242,7 @@ impl Checker {
             let elsewhere = self.got_at(src);
             self.dl.download_within(src, name, cap, limit, self.cfg.source_timeout, elsewhere)
         } else {
-            use std::io::Read;
-            let mut b = vec![];
-            std::fs::File::open(format!("{}/{}", src, name)).ok().and_then(|f| f.take(cap as u64 + 1).read_to_end(&mut b).ok()).map(|_| b)
+            read_plain_file(&format!("{}/{}", src, name), cap)
         };
         let spent = self.now() - t;
         *self.slow.entry(src.to_string()).or_insert(0.0) += spent;
@@ -970,6 +1326,20 @@ impl Checker {
                 return Ok((false, Some(PARENT.into())));
             }
         };
+        // every live block's ancestors stay live: a parent whose eCash block was reorganised away is dead for good (its hash covers
+        // that block), and the sidechain's nodes drop what is built on it. Only a block eCash showed and then dropped counts: one it
+        // never showed (older than the enforcer's first block, or not synced yet) is no sign of a reorganisation
+        if let Some(pl) = &par.l1 {
+            if self.eca.info.contains_key(pl) && !self.eca.pos.contains_key(pl) {
+                return Ok((false, Some("its parent's eCash block was reorganised away".into())));
+            }
+        }
+        // a record block eCash hasn't shown since the restart (its block may have been reorganised away while this checker was
+        // stopped, when `info` couldn't see it): nothing is built on it until a recheck finds it live. Its children count as unmatched,
+        // so a dead one pauses the vote
+        if self.unchecked.contains(&prev) {
+            return Ok((false, Some("its parent is a record block eCash hasn't shown since the restart".into())));
+        }
         if par.height + 1 > self.cfg.rules.last_height {
             self.halt = Some(format!("the pinned program is only good to height {}: pin a newer one", self.cfg.rules.last_height));
             return Ok((false, None));
@@ -1229,10 +1599,17 @@ impl Checker {
 
     /// Record blocks whose eCash block the enforcer didn't know when the record was read: checked as soon as it does
     pub fn recheck(&mut self) {
+        // the base has no header left to check: it was checked before the cut and the record's checksum covers it, so it leaves the
+        // list once eCash shows its block again
+        if let Some(b) = self.base.filter(|b| self.unchecked.contains(b)) {
+            if self.blocks.get(&b).and_then(|x| x.l1.as_ref()).map(|m| self.eca.pos.contains_key(m) && self.eca.info.contains_key(m)).unwrap_or(false) {
+                self.unchecked.remove(&b);
+            }
+        }
         let ready: Vec<H32> = self
             .unchecked
             .iter()
-            .filter(|x| self.blocks.get(*x).and_then(|b| b.l1.as_ref()).map(|m| self.eca.info.contains_key(m)).unwrap_or(false))
+            .filter(|x| self.blocks.get(*x).filter(|b| b.header.is_some()).and_then(|b| b.l1.as_ref()).map(|m| self.eca.pos.contains_key(m) && self.eca.info.contains_key(m)).unwrap_or(false))
             .copied()
             .collect();
         for bh in ready {
@@ -1240,7 +1617,7 @@ impl Checker {
             let b = &self.blocks[&bh];
             let m = b.l1.clone().unwrap();
             let c = self.f.commitment(b.header.as_ref().unwrap());
-            if self.eca.info[&m].commit.as_deref() != Some(&c[..]) || !self.placed(b.header.as_ref().unwrap(), &m) {
+            if self.eca.info[&m].commit.as_deref() != Some(&c[..]) || !self.placed(b.header.as_ref().unwrap(), &m) || !self.timed(b.header.as_ref().unwrap(), self.eca.info[&m].time) {
                 self.say("ALARM", "its record can't be trusted (a block eCash never committed to): starting again from the empty ledger", None);
                 self.clean();
                 return;
@@ -1262,6 +1639,9 @@ impl Checker {
         self.slow.clear();
         self.end = end.unwrap_or_else(|| self.now() + self.budget);
         self.why.clear();
+        if self.below_base().is_some() {
+            return Ok(());
+        }
         let tip = self.tip();
         let l1 = self.blocks[&tip].l1.clone();
         // an old loser that the chain has long passed
@@ -1270,10 +1650,12 @@ impl Checker {
             None => 0,
         };
         let have: HashSet<Option<String>> = self.blocks.values().map(|b| b.l1.clone()).collect();
+        let fl = self.floor();
         let todo: Vec<String> = self
             .eca
             .chain
             .iter()
+            .skip(fl)
             .filter(|m| self.eca.info[*m].commit.is_some() && !have.contains(&Some((*m).clone())) && !self.bad.contains_key(*m))
             .cloned()
             .collect();
@@ -1349,6 +1731,13 @@ impl Checker {
         }
     }
 
+    /// Where the eCash commitments that still count begin: at the base's own, once blocks below it are cut; else at eCash's first
+    /// block. An earlier one is a cut block's, or a branch's that left the chain below the base: it is never fetched again, and
+    /// never counted for a hidden branch
+    pub fn floor(&self) -> usize {
+        self.base.and_then(|b| self.blocks.get(&b)).and_then(|b| b.l1.as_ref()).and_then(|m| self.eca.pos.get(m).copied()).unwrap_or(0)
+    }
+
     /// The highest checked block. On a tie, the one eCash committed to first: every checker then agrees, and nodes mostly saw that one
     /// first.
     pub fn tip(&self) -> H32 {
@@ -1367,31 +1756,49 @@ impl Checker {
                 best = Some(k);
             }
         }
-        best.map(|x| x.3).unwrap_or(self.f.genesis)
+        // nothing live: the enforcer is behind the record (a reindex, a resync). Once the record is cut the empty ledger is gone, so the
+        // base stands in; decide() pauses until eCash shows it again (below_base())
+        best.map(|x| x.3).unwrap_or_else(|| self.base.filter(|b| self.blocks.contains_key(b)).unwrap_or(self.f.genesis))
+    }
+
+    /// -> why it can't judge or vote yet, if the enforcer's eCash chain doesn't reach the record's base: nothing above it can be placed
+    pub fn below_base(&self) -> Option<String> {
+        let m = self.base.and_then(|b| self.blocks.get(&b)).and_then(|b| b.l1.clone())?;
+        if self.eca.pos.contains_key(&m) {
+            return None;
+        }
+        Some(format!("the enforcer's eCash chain doesn't show the record's oldest kept block ({}) yet: waiting for it to catch up", &m.chars().take(16).collect::<String>()))
     }
 
     // ---- deciding
     /// -> (bundle ID to back or None, its transaction, the reason)
     pub fn decide(&mut self) -> (Option<H32>, Option<Vec<u8>>, String) {
         self.in_doubt = None;
+        if let Some(w) = self.below_base() {
+            self.in_doubt = Some(w.clone());
+            return (None, None, w);
+        }
         let tip = self.tip();
         let b = self.blocks[&tip].clone();
         let mut path: HashMap<Option<String>, H32> = HashMap::new();
         let mut h = Some(tip);
-        while let Some(x) = h {
-            let bx = &self.blocks[&x];
-            path.insert(bx.l1.clone(), x);
-            h = bx.parent;
+        while let Some(bx) = h.and_then(|x| self.blocks.get(&x).map(|b| (x, b))) {
+            path.insert(bx.1.l1.clone(), bx.0);
+            h = bx.1.parent;
         }
         if let Some(lt) = self.last_tip {
             let on_path = path.values().any(|x| *x == lt);
             let live = self.blocks.get(&lt).and_then(|x| x.l1.as_ref()).map(|m| self.eca.pos.contains_key(m)).unwrap_or(false);
             if !on_path && live {
                 self.say("ALARM", &format!("the sidechain switched to another branch, at height {}", b.height), None);
-                self.in_doubt = Some("the sidechain switched to another branch".into());
+                self.switched = Some("the sidechain switched to another branch".into());
             }
         }
         self.last_tip = Some(tip);
+        // kept until a cycle ends (cycle(), group.rs): a cycle that fails before known mode reads it must not lose it
+        if let Some(w) = &self.switched {
+            self.in_doubt = Some(w.clone());
+        }
         if let Some(hlt) = &self.halt {
             self.in_doubt = Some(hlt.clone());
             return (None, None, hlt.clone());
@@ -1407,7 +1814,8 @@ impl Checker {
             return (None, None, why);
         }
         // commitments that could still be part of a valid branch: a block that itself breaks the rules can't
-        let marks: Vec<String> = self.eca.chain.iter().filter(|m| self.eca.info[*m].commit.is_some() && !self.bad.contains_key(*m)).cloned().collect();
+        // from the base's own commitment on: earlier ones are cut blocks', or branches' that left the chain below the base
+        let marks: Vec<String> = self.eca.chain.iter().skip(self.floor()).filter(|m| self.eca.info[*m].commit.is_some() && !self.bad.contains_key(*m)).cloned().collect();
         let mut miss = 0usize;
         while miss < marks.len() && !path.contains_key(&Some(marks[marks.len() - 1 - miss].clone())) {
             miss += 1;
@@ -1437,12 +1845,16 @@ impl Checker {
         let name = sha2(&bu.tx);
         let mut first = None;
         let mut h = tip;
-        while let Some(hd) = self.blocks[&h].header.clone() {
+        // it stops at the base, which has no header: a bundle named since before it counts as made there, which can only wait
+        while let Some(hd) = self.blocks.get(&h).and_then(|b| b.header.clone()) {
             if self.f.get(&hd, "bundle") != name {
                 break;
             }
             first = Some(self.blocks[&h].height);
-            h = self.blocks[&h].parent.expect("a block with a header has a parent");
+            match self.blocks[&h].parent {
+                Some(p) => h = p,
+                None => break,
+            }
         }
         let first = match first {
             None => return (None, None, "no block names the bundle yet".into()),
@@ -1471,8 +1883,7 @@ impl Checker {
     /// Some(why) when a hidden branch could be too close to this chain, counted over eCash since the block at height `made`
     fn hidden_lead(&mut self, tip: H32, made: i64, path: &HashMap<Option<String>, H32>, marks: &[String]) -> Option<String> {
         let (mut h, mut l1) = (Some(tip), None);
-        while let Some(x) = h {
-            let bx = &self.blocks[&x];
+        while let Some(bx) = h.and_then(|x| self.blocks.get(&x)) {
             if bx.height < made {
                 break;
             }
@@ -1534,7 +1945,7 @@ impl Checker {
             return (None, None, w);
         }
         let txt = format!("backing bundle {}, made at height {}, listed by height {}, {} live", &disp(&bu.m6id)[..16], bu.made, bu.since, b.bundles.len());
-        (Some(bu.m6id), Some(bu.tx), txt)
+        (Some(bu.m6id), Some(bu.tx.to_vec()), txt)
     }
 
     // ---- voting, through the miner's own enforcer
@@ -1549,6 +1960,26 @@ impl Checker {
             UNSURE.store(true, Ordering::SeqCst);
         }
         r
+    }
+
+    /// Its vote call failed: it abstains. The bundle policy goes to NONE if someone changed it (automatic votes), and its own slot's
+    /// explicit acks come off, so nothing stays backed for its slot while it can't vote. -> Err if that too fails
+    pub fn abstain(&mut self) -> Result<(), CallFailed> {
+        let st = self.enf.p("GetBlockProducerState", &obj(vec![]))?;
+        if dget(&st, "withdrawalBundlePolicy")?.and_then(|p| p.as_str()) != Some("WITHDRAWAL_BUNDLE_POLICY_NONE") {
+            self.act("SetWithdrawalBundlePolicy", &obj(vec![("policy", s("WITHDRAWAL_BUNDLE_POLICY_NONE"))]), false)?;
+        }
+        if let Some(a) = dget(&st, "explicitBundleAcks")? {
+            for x in a.as_arr().ok_or_else(|| odd("TypeError acks isn't a list"))? {
+                let sc = dget(x, "sidechainNumber")?.map(|v| v.as_int().ok_or_else(|| odd("ValueError a slot that isn't a number"))).transpose()?.unwrap_or(0);
+                if sc == self.slot {
+                    let id = dget(x, "m6id")?.ok_or_else(|| odd("KeyError 'm6id'"))?.clone();
+                    self.act("SetWithdrawalBundleAck", &obj(vec![("sidechainNumber", int(self.slot)), ("m6id", id), ("ack", Value::Bool(false))]), false)?;
+                }
+            }
+        }
+        self.set = Some(HashSet::new());
+        Ok(())
     }
 
     pub fn vote(&mut self, want: Option<H32>, tx: Option<&[u8]>) -> Result<bool, CallFailed> {
@@ -1612,9 +2043,16 @@ impl Checker {
                 // known mode: into its record first (may_hand), so the hand-over is never taken for a stranger's
                 if self.cfg.propose && self.eca.history(&wb).is_empty() && self.eca.chain.len() as i64 - self.sent_at >= self.cfg.propose_every && self.may_hand(&wb) {
                     let req = obj(vec![("sidechainId", int(self.slot)), ("transaction", s(&base64(tx)))]);
-                    self.act("ProposeWithdrawalBundle", &req, true)?;
+                    // a hand-over that fails ends nothing (nothing stored means nothing backed): said, and tried again after
+                    // propose_every blocks, as known mode's. It must not fail the cycle, its status and heartbeat, at every poll
                     self.sent_at = self.eca.chain.len() as i64;
-                    self.say("info", &format!("proposed bundle {}", &disp(&wb)[..16]), None);
+                    match self.act("ProposeWithdrawalBundle", &req, true) {
+                        Ok(_) => self.say("info", &format!("proposed bundle {}", &disp(&wb)[..16]), None),
+                        Err(e) => {
+                            let t: String = e.0.chars().take(200).collect();
+                            self.say("ALARM", &format!("handing bundle {} to the enforcer failed: {}. It tries again in {} blocks", &disp(&wb)[..16], t, self.cfg.propose_every), None);
+                        }
+                    }
                 }
             }
         }
@@ -1638,15 +2076,24 @@ impl Checker {
         }
     }
 
+    /// the guard set NEW_SLOTS but couldn't write its record: the run ends (a restart wouldn't know to put ALL back), saying so
+    fn kept_or_say(&self, kept: Result<(), Fail>) -> Result<(), Fail> {
+        kept.map_err(|f| match f {
+            Fail::Crash(e) => Fail::Crash(format!(
+                "{}. The enforcer's proposal setting is now NEW_SLOTS: set ALL again by hand once no takeover of {} is pending",
+                e,
+                slots_or(&self.watch)
+            )),
+            f => f,
+        })
+    }
+
     /// the guard's changes on disk while they last, so a restart can undo them
     pub fn keep_guard(&self) -> Result<(), Fail> {
         let f = format!("{}/guard", self.cfg.gdir);
         let w = || -> std::io::Result<()> {
             match &self.taken {
-                None => match std::fs::remove_file(&f) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-                    _ => Ok(()),
-                },
+                None => crate::util::durable_remove(&f),
                 Some(g) => write_guard(&self.cfg.gdir, g),
             }
         };
@@ -1681,7 +2128,14 @@ impl Checker {
                 return Err(e.into());
             }
         };
-        self.guard_with(props, held)
+        // a call or answer that fails later (one unreadable entry in explicitAcks, say) leaves it just as unable to tell
+        match self.guard_with(props, held) {
+            Err(Fail::Call(e)) => {
+                self.guard_in_doubt()?;
+                Err(Fail::Call(e))
+            }
+            r => r,
+        }
     }
 
     /// the proposals pending, and who holds each slot (its description and activation height)
@@ -1716,11 +2170,15 @@ impl Checker {
         if dget(&st, "ackPolicy")?.and_then(|p| p.as_str()) != Some(ALL) {
             return Ok(());
         }
-        if self.taken.is_none() {
+        let kept = if self.taken.is_none() {
             self.taken = Some(Taken { pool: ALL.into(), added: vec![] });
-            self.keep_guard()?; // first: a restart must know the pool's own setting
-        }
+            self.keep_guard() // first: a restart must know the pool's own setting
+        } else {
+            Ok(())
+        };
+        // off ALL even if the record can't be written: a takeover acked is worse than a setting to put back by hand
         self.set_proposal_policy(NEW_SLOTS)?;
+        self.kept_or_say(kept)?;
         let t = format!("it can't tell whether a takeover of {} is pending, and the enforcer acks every proposal (ALL): set to NEW_SLOTS until it can tell", slots_or(&self.watch));
         self.say("ALARM", &t, None);
         Ok(())
@@ -1789,8 +2247,10 @@ impl Checker {
         let on = self.taken.is_some();
         if !mine.is_empty() && !on && pol == ALL {
             self.taken = Some(Taken { pool: pol.clone(), added: vec![] });
-            self.keep_guard()?; // first: a restart must know the pool's own setting
+            let kept = self.keep_guard(); // first: a restart must know the pool's own setting
+            // off ALL even if the record can't be written: a takeover acked is worse than a setting to put back by hand
             self.set_proposal_policy(NEW_SLOTS)?;
+            self.kept_or_say(kept)?;
             self.say("ALARM", "the enforcer acked every proposal, takeovers too (ALL): set to NEW_SLOTS while the takeover is pending. Every other proposal is acked as before", None);
         } else if on && !mine.is_empty() && pol == ALL {
             self.set_proposal_policy(NEW_SLOTS)?;
@@ -1841,13 +2301,23 @@ impl Checker {
 
     pub fn cycle(&mut self) -> Result<(), Fail> {
         let t = monotonic();
+        // the takeover guard first: it uses nothing the judging gives, and no slow or failing stage after it may delay or skip it
+        let (takeovers, guard) = self.guard_stage()?;
+        let now = self.holders.get(&self.slot).cloned();
+        self.holder_check(now.as_ref())?;
         self.follow_stage()?;
+        self.judged = true;
+        // the judging has its own time (its budget): a beat after it, as in a program of several chains, but after failed cycles only
+        // for a few (may_beat)
+        if self.may_beat() {
+            self.beat()?;
+        }
         let (want, tx, why) = self.decide_stage()?;
         let voting = if self.known.is_some() { self.known_vote(want, tx.as_deref())? } else { self.vote(want, tx.as_deref())? };
-        let (takeovers, guard) = self.guard_stage()?;
         let known = self.known_status();
         let st = self.status(want, &why, voting, takeovers.as_deref(), &guard, known, t);
         self.finish(&st)?;
+        self.switched = None; // this cycle acted on it
         self.beat()
     }
 
@@ -1883,7 +2353,7 @@ impl Checker {
         Ok((want, tx, why))
     }
 
-    /// The takeover guard, after the vote. -> (the takeovers, None if its call failed; what status.json says of it)
+    /// The takeover guard, first in each cycle. -> (the takeovers, None if its call failed; what status.json says of it)
     pub fn guard_stage(&mut self) -> Result<(Option<Vec<Takeover>>, String), Fail> {
         // The guard is a second duty: when a call of its fails, the bundle vote, the status and the heartbeat go on, and the guard is
         // asked again at every poll until its calls work (main.rs). If it couldn't read, guard() has already kept the enforcer off ALL.
@@ -1964,6 +2434,16 @@ impl Checker {
             .map_err(|e| Fail::Crash(format!("can't write its status: {}", e)))
     }
 
+    /// a beat whose failure costs nothing here: at start, before any vote of this run
+    /// a beat after a stage that worked this cycle: always while the last cycle ran to its end, and for FAILED_BEATS cycles after
+    pub fn may_beat(&self) -> bool {
+        self.ok || self.fails < FAILED_BEATS
+    }
+
+    pub fn beat_quietly(&self) {
+        let _ = self.beat();
+    }
+
     pub fn beat(&self) -> Result<(), Fail> {
         // once a stop has begun, no more beats: the watchdog's time runs from the last one, so it clears soon after a stop that hangs
         // while the enforcer refuses the clearing calls
@@ -1979,7 +2459,20 @@ impl Checker {
 
 /// what was said about a bundle at this height, checked: an error if it can't be
 pub fn bundle(status: &str, made: i64, n: i64, tx: &str, height: i64) -> Result<Bundle, String> {
-    let tx = unhex(tx)?;
+    bundle_of(status, made, n, Arc::new(unhex(tx)?), height)
+}
+
+/// a record bundle's transaction: by key in the record's "txs", or whole, as an older record holds it
+fn tx_in(b: &Value, txs: &HashMap<String, Arc<Vec<u8>>>) -> Result<Arc<Vec<u8>>, String> {
+    match (b.get("txref"), b.get("tx")) {
+        (Some(k), _) => txs.get(k.as_str().ok_or("TypeError a bundle's key")?).cloned().ok_or_else(|| "a bundle the record doesn't hold".to_string()),
+        (None, Some(t)) => Ok(Arc::new(unhex(t.as_str().ok_or("TypeError a bundle")?)?)),
+        (None, None) => Err("KeyError 'txref'".into()),
+    }
+}
+
+/// bundle(), for a transaction already read (a record's shared copy)
+pub fn bundle_of(status: &str, made: i64, n: i64, tx: Arc<Vec<u8>>, height: i64) -> Result<Bundle, String> {
     strip_inputs(&tx)?;
     if !["pending", "paid", "failed"].contains(&status) || !(0 < made && made <= height) {
         return Err("nonsense about the bundle".into());
@@ -1990,7 +2483,11 @@ pub fn bundle(status: &str, made: i64, n: i64, tx: &str, height: i64) -> Result<
 /// one of a Thunder-kind chain's live bundles after the block at this height, checked: an error if it can't be. Heights are the
 /// checker's. The bundle ID must be the hash of the transaction, and the transaction a bundle as eCash votes on it (zero_inputs).
 pub fn live(status: &str, made: i64, since: i64, m6id: &str, tx: &str, height: i64) -> Result<Live, String> {
-    let tx = unhex(tx)?;
+    live_of(status, made, since, m6id, Arc::new(unhex(tx)?), height)
+}
+
+/// live(), for a transaction already read (a record's shared copy)
+pub fn live_of(status: &str, made: i64, since: i64, m6id: &str, tx: Arc<Vec<u8>>, height: i64) -> Result<Live, String> {
     crate::format::zero_inputs(&tx)?;
     let id = sha2(&tx);
     if !["waiting", "voting"].contains(&status) || !(1 <= made && made <= since && since <= height) || disp(&id) != m6id {
@@ -2264,7 +2761,7 @@ impl Checker {
     fn path_set(&self) -> HashSet<H32> {
         let mut out = HashSet::new();
         let mut h = Some(self.tip());
-        while let Some(x) = h {
+        while let Some(x) = h.filter(|x| self.blocks.contains_key(x)) {
             out.insert(x);
             h = self.blocks[&x].parent;
         }

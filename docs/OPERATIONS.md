@@ -57,8 +57,10 @@ How SideSnark decides is in [DESIGN.md](DESIGN.md).
   - both kept on 127.0.0.1. Neither asks for a password, so anything that can reach the gRPC port can change the miner's votes.
 - **For each sidechain:** its rules program, its data file, and at least two sources of its blocks. Each sidechain's folder in
   [chains/](../chains) says where to get them.
-- **Disk:** little for FreeBank, whose state is a short fingerprint kept in the record. Thunder's state is its whole set of coins.
-  SideSnark keeps a full copy for every block within 144 blocks of the tip. Each copy is at most the data file's `state_max_bytes`.
+- **Disk:** little for FreeBank, whose state is a short fingerprint kept in the record. The record keeps the last 12,240 blocks, about
+  7 MB at most, plus each bundle they name, stored once, up to about 100 KB each. Every header is kept in a file of its own, about
+  7 MB a year. Thunder's state is its whole set of coins. SideSnark keeps a full copy for every block within 144 blocks of the tip.
+  Each copy is at most the data file's `state_max_bytes`.
 
 ## 2. Install, and check the locked box
 
@@ -306,7 +308,7 @@ Notes on the example:
 - The chains' folders are `/var/lib/sidesnark/130` and `/var/lib/sidesnark/9`.
 
 **For known mode**, set `"bundle_mode": "known"` and add `"template_addr": "127.0.0.1:8122"`. Read section 4 first: in known mode
-this pool backs none of Thunder's bundles while known mode is up.
+this pool backs Thunder's bundles by ID, as ack mode does, and only with a second opinion that agrees.
 
 ## 4. Ack mode and known mode
 
@@ -343,9 +345,20 @@ Known mode is for pools that keep the enforcer on its default, `KNOWN`.
   known mode down for longer.
 - **How it backs:** it hands the enforcer only the bundles it judges valid, and `KNOWN` backs them. Each round, it reads a template
   and checks that for each watched slot the next block backs or proposes no bundle but that one.
+- **A bundle someone else listed first.** `KNOWN` backs only bundles this enforcer stores, and SideSnark never hands over a bundle
+  eCash has already listed. So when another pool lists a valid bundle first, known mode acks it by ID, as ack mode does:
+  - only while that bundle is the one it judges valid now, pending, and not backed by the template;
+  - it writes the ack into its record first, so a restart never takes it for a stranger's, and removes it in the round the bundle
+    stops being the one it judges valid;
+  - it does the same for a bundle it handed over that `KNOWN` hasn't backed after 6 rounds;
+  - after 12 rounds of a valid bundle pending and not backed, it logs an ALARM: the enforcer isn't keeping its acks or hand-overs.
+- **SideSnark must be the only one that gives this enforcer bundles for watched slots.** `KNOWN` backs any bundle the enforcer
+  holds. A sidechain node connected to the same enforcer can hand it one between SideSnark's rounds, and the next block would back
+  it before SideSnark sees it. So connect no sidechain node for a watched slot to this enforcer, and keep its gRPC port reachable by
+  SideSnark alone.
 - **It hands over bundles for FreeBank's kind only,** that is, only for chains whose header names the bundle.
-  - For Thunder, known mode still guards against strangers' bundles, but while it is up, this pool backs none of Thunder's bundles.
-  - To back Thunder's bundles, use ack mode.
+  - Thunder's own nodes list its bundles, so for Thunder known mode backs by ID, as above, and guards against strangers' bundles.
+  - As in ack mode, it backs a Thunder bundle only when the second opinion agrees with the rules program. Without one, it backs none.
 - **Down.** On any doubt, SideSnark goes *down*:
   - it records why in its record;
   - it sets the policy to `NONE`;
@@ -355,7 +368,9 @@ Known mode is for pools that keep the enforcer on its default, `KNOWN`.
   - any chain's vote pauses for doubt: a reason that starts with `paused:`, a chain that halted, a sidechain that switched branch, or
     the enforcer's eCash tip going back;
   - the template doesn't read;
-  - the template backs or proposes, for a watched slot, a bundle SideSnark doesn't judge valid;
+  - the template backs or proposes, for a watched slot, a bundle SideSnark doesn't judge valid (a template cache may show an ack it
+    has just removed for up to 20 rounds, while eCash's tip stays the same);
+  - someone else adds an explicit ack for a watched slot;
   - someone changes the policy;
   - the watchdog clears the votes, for example because the enforcer didn't answer for longer than `watchdog_seconds`.
 
@@ -384,6 +399,10 @@ setting back one:
 - **Its record:** it writes what it changed to `<dir>/guard` first, so that a restart can undo it. While that file exists, the
   enforcer stays at `NEW_SLOTS`. If SideSnark stops for good, set the setting you want by hand (section 10).
 - **Your own acks:** an ack you give a takeover by hand is yours. SideSnark leaves it alone, and flags it.
+- **A takeover that went through:** each chain's folder keeps the sidechain that held its slot when SideSnark first saw it
+  (`<dir>/holder`: its description hash and activation height). If another sidechain holds the slot later, in this run or after a
+  restart, that chain halts and abstains until a restart. To go on with the new sidechain, pin a data file and rules program for it,
+  remove `<dir>/holder`, and restart.
 
 ## 5. The watchdog, and running both under systemd
 
@@ -412,6 +431,8 @@ sidesnark watchdog /etc/sidesnark/settings.json
 - SideSnark prints a line at start when this can happen:
   `careful: a slow block can take this checker N s, and the watchdog waits only M s`.
 - A longer wait leaves a dead SideSnark's votes in place for longer. They count only in blocks found in that time.
+- With several chains, each chain's judging beats when it ends, so the rule is for one chain, not their sum. After a failed round
+  that holds for three rounds; if rounds keep failing after the judging, the beats stop and the watchdog clears the votes.
 
 **Stopping.** SIGTERM, SIGINT or SIGHUP stops SideSnark. SIGHUP doesn't reload anything: it stops SideSnark too. On a stop, SideSnark:
 - ends any rules program that is running;
@@ -558,7 +579,7 @@ Messages are quoted by their first words.
 | Alarm | What it means | What to do |
 |---|---|---|
 | `someone changed the enforcer's voting policy to ...: put back` | Something else set the bundle policy (ack mode). | Find what did. Two tools mustn't share these settings. |
-| `someone added a vote for ...: removed` / `someone removed the vote for ...: put back` | Something else changed the acks for a watched slot. | The same. |
+| `someone added a vote for ...: removed` / `someone removed the vote for ...: put back` | Something else changed the acks for a watched slot. In known mode, an added one also takes known mode down. | The same. |
 | `the enforcer didn't answer: ...` | The enforcer is down or restarting. SideSnark tries again at every poll. It writes no heartbeat meanwhile, so after `watchdog_seconds` the watchdog may clear the votes when the enforcer answers again. | Check the enforcer. In known mode, restart SideSnark afterwards. |
 | `someone is paying to extend the sidechain with a block that breaks its rules: ...` | A committed block that the rules program judged invalid. SideSnark ignores it. Blocks built on it count as unmatched, so a run of them pauses the vote. | Tell the sidechain's developers if it keeps happening. |
 | `the sidechain switched to another branch, at height ...` | A sidechain reorganisation. Ack mode votes on. Known mode goes down. | Usually nothing. |
@@ -576,13 +597,14 @@ Messages are quoted by their first words.
 | `the enforcer acked every proposal, takeovers too (ALL): set to NEW_SLOTS ...` / `the enforcer acks every proposal again (ALL) ...: put back to NEW_SLOTS` | The takeover guard is holding `NEW_SLOTS` (section 4). | Leave it. Setting `ALL` by hand while the takeover is pending gets undone. |
 | `it can't tell whether a takeover of ... is pending, and the enforcer acks every proposal (ALL): set to NEW_SLOTS ...` | The guard couldn't read the proposals, so it holds `NEW_SLOTS` until it can. | Check the enforcer. |
 | `the pool backed the takeover ... by hand: left alone` | There is an explicit ack for that takeover. | If it isn't yours, remove it. |
-| `the sidechain in slot ... changed: a takeover went through` | A new sidechain holds the slot, and has inherited its escrow and pending bundles. | Find out what happened. Your data file describes the old sidechain. |
+| `the sidechain in slot ... changed: a takeover went through` / `the sidechain in slot ... is not the one this chain's folder was made for` | A new sidechain holds the slot, and has inherited its escrow and pending bundles. That chain halts. | Find out what happened. Your data file describes the old sidechain (section 4, the takeover guard). |
 | `the takeover guard's call to the enforcer failed: ...` / `its takeover guard record can't be read` | The guard couldn't act. It tries again at every poll. | Check the enforcer, and the folder's permissions. |
 | `no sign of the checker: cleared ... votes` (watchdog) | SideSnark was silent for `watchdog_seconds`. | Look at SideSnark's log, and restart it. |
 | `no sign of the checker, and the enforcer acks every proposal (ALL): ... Set to NEW_SLOTS` (watchdog) | The same, and the watchdog took over the takeover guard. | A restarted SideSnark puts `ALL` back once no takeover is pending. |
 | `known mode: ... The enforcer's bundle policy is NONE: ...` | Known mode went down (section 4). | Fix what `until` names, then restart. |
 | `known mode: the enforcer's template shows ... where this checker set ...` | The template doesn't show what SideSnark set. | Check that `template_addr` is the server the pool mines from, and that its cache is off or short. |
 | `known mode: can't look at the enforcer's template` / `the enforcer's template doesn't read` | The template server is down, or the address is wrong. | Check `template_addr` and the enforcer's flags. |
+| `the enforcer's next block still doesn't back bundle ..., which this checker judges valid, after N looks` | Known mode acked a valid bundle by ID, or handed it over, and the enforcer's template still doesn't back it. | Check that `template_addr` is the server the pool mines from, and the enforcer's logs. |
 | `known mode: the enforcer stores bundle ... which this checker didn't hand over` | A stranger's bundle. `KNOWN` stays off while it is pending or proposed. | Nothing: it clears once eCash settles that bundle. |
 | `handing bundle ... to the enforcer failed: ...` | A hand-over didn't go through. It tries again after `propose_every` blocks. | Check the enforcer if it keeps happening. |
 | `proof system ... refused the proof from source ...` | A bad proof from that source. The block is judged by the re-run. This is said at most once a day per system; every one is counted. | Tell the source's operator. |
@@ -599,14 +621,17 @@ In `dir`, SideSnark's own folder:
 | `status.json` | See above. |
 | `alarms.log` | SideSnark's ALARM lines, added at the end. The watchdog's lines go to its own log, apart from its one about the takeover guard. |
 | `guard` | The takeover guard's record. It exists only while the guard holds `NEW_SLOTS`, and holds the pool's own proposal setting (`pool`) and the takeovers it acked by name (`added`). |
-| `known` | Known mode's record: why it is down (`down`), strangers' bundles (`bad`), and the bundles it handed over (`handed`). |
+| `known` | Known mode's record: why it is down (`down`), strangers' bundles (`bad`), the bundles it handed over (`handed`), and its own acks by ID while up (`acked`). |
 | `poke` | Not written by SideSnark. Create it (`touch <dir>/poke`) to make SideSnark try every source again now. SideSnark deletes it. |
 
 In each chain's folder (the same folder, in the one-chain shape):
 
 | File | What it is |
 |---|---|
-| `state` | The chain's record: every checked block and its state fingerprint, tied to the pinned programs. Its first line is the sha256 of the rest. A damaged record, or one made with another program, is dropped with an ALARM, and the chain is re-run from genesis. |
+| `state` | The chain's record: the checked blocks of the last 12,240 and their state fingerprints, each bundle once, tied to the pinned programs. It is written only when it changes. Its first line is the sha256 of the rest. A damaged record, or one made with another program, is dropped with an ALARM, and the chain is re-run from genesis. |
+| `headers` | Every header below the record's blocks, oldest first, added to as the chain grows. The rules program may ask for any of them. If it doesn't fit the record, the record is dropped with an ALARM, as a damaged one is. |
+| `ecash_top` | The highest eCash block this chain has seen. It outlives a dropped record, so an enforcer restored to an older chain is still caught. |
+| `holder` | The sidechain that held this chain's slot when SideSnark first saw it. It outlives a dropped record too. |
 | `states/` | Thunder only: the full state after each recent block, named by its digest. |
 | `status.json` | This chain's status (several chains). |
 | `proofs.json` | The proof record, when proofs are on. |
@@ -663,7 +688,8 @@ from.
 **Two kinds of entry in `sources`:**
 - `http://host[:port]/path`. Files are fetched as `<path>/<file>`. A big file arriving over a slow link is resumed over several rounds
   with byte ranges, where the server supports them.
-- A local folder.
+- A local folder. Only plain files are read from it: a pipe, device or socket with a block's name is skipped, as a missing block is.
+  Keep it on a local disk: a hung network mount can stall a read, and with it the heartbeat.
 
 SideSnark speaks plain HTTP only. That is safe, because it checks every byte against eCash's commitments and its own state.
 - An `https://` entry stops the start: SideSnark has no TLS. So does an entry with a user name (`user@host`), any other `scheme://`,

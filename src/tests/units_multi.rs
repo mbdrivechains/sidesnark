@@ -31,7 +31,7 @@ pub struct MS {
     pub tip: String,
 }
 impl MS {
-    fn new() -> MS {
+    pub fn new() -> MS {
         MS {
             policy: ALL_B.into(),
             acks: vec![],
@@ -182,11 +182,11 @@ impl Rpc for ME {
 
 // ---------------------------------------------------------------- two chains in one program
 /// FreeBank's kind, slot 130 and slot 2, each a World of its own (its own blocks and mirrors), one enforcer, one program folder
-struct Two {
-    w: [World; 2],
-    e: Rc<RefCell<MS>>,
-    gdir: String,
-    g: Group,
+pub struct Two {
+    pub w: [World; 2],
+    pub e: Rc<RefCell<MS>>,
+    pub gdir: String,
+    pub g: Group,
 }
 fn world(slot: i64, gdir: &str, known: bool) -> World {
     let mut w = World::shaped(&FMT.replace("\"slot\": 130", &format!("\"slot\": {}", slot)), 2, 2, 3);
@@ -207,7 +207,7 @@ fn chk(w: &World, e: &Rc<RefCell<MS>>) -> Checker {
     c
 }
 impl Two {
-    fn new(known: bool) -> Two {
+    pub fn new(known: bool) -> Two {
         let gdir = tmpdir();
         let w = [world(130, &gdir, known), world(2, &gdir, known)];
         let e = Rc::new(RefCell::new(MS::new()));
@@ -219,7 +219,7 @@ impl Two {
         Two { w, e, gdir, g }
     }
     /// each chain's bundle (tag) made and buried, so each backs it: slot 130 "a", slot 2 "b"
-    fn bundles(&mut self) {
+    pub fn bundles(&mut self) {
         for (i, tag) in [(0, "a"), (1, "b")] {
             let (w, c) = (&self.w[i], &mut self.g.cs[i]);
             let t = run(w, c, w.g, 4);
@@ -227,16 +227,16 @@ impl Two {
             run(w, c, t, 3);
         }
     }
-    fn tick(&self) {
+    pub fn tick(&self) {
         for w in &self.w {
             let st = w.s.borrow().step;
             w.tick(st);
         }
     }
-    fn list(&self, sl: i64, tag: &str) {
+    pub fn list(&self, sl: i64, tag: &str) {
         self.e.borrow_mut().props.entry(sl).or_default().push(hex(&m6(tag)));
     }
-    fn acks(&self) -> Vec<(i64, String)> {
+    pub fn acks(&self) -> Vec<(i64, String)> {
         let mut a = self.e.borrow().acks.clone();
         a.sort();
         a
@@ -591,9 +591,10 @@ fn known_removes_strangers_acks_for_every_watched_slot() {
     t.vote(Some(A), Some(B));
     t.e.borrow_mut().acks = vec![(2, x()), (7, "07".repeat(32))];
     t.vote(Some(A), Some(B));
-    assert_eq!(t.acks(), vec![(7, "07".repeat(32))], "slot 2's stranger ack removed; an unwatched slot's left");
-    assert!(t.up(), "a removal alone isn't trouble: it checks again");
-    assert!(t.g.cs[0].known.as_ref().unwrap().recheck);
+    assert!(!t.acks().contains(&(2, x())), "slot 2's stranger ack removed");
+    assert!(t.acks().contains(&(7, "07".repeat(32))), "an unwatched slot's left");
+    assert!(!t.up(), "a stranger's ack takes known mode down");
+    assert!(t.g.cs[0].known.as_ref().unwrap().rec.down.as_deref().unwrap_or("").contains("slot 2: someone else added an explicit ack"));
     assert_eq!(t.heard(1, "ALARM", "someone added a vote for"), 1, "said by slot 2's chain");
 }
 

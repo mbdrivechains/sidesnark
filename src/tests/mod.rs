@@ -10,6 +10,10 @@ mod units_d;
 mod attacks;
 mod attacks_rust_a;
 mod attacks_rust_b;
+mod attacks_rust_c;
+mod attacks_rust_d;
+mod units_e;
+mod units_f;
 mod units_known;
 mod units_multi;
 mod units_thunder;
@@ -143,13 +147,16 @@ pub fn arr_mut(v: &mut Value) -> &mut Vec<Value> {
 }
 
 pub fn bundle_tx(tag: &str) -> Vec<u8> {
+    // a tag that starts "big": about 49 kB, near the largest FreeBank makes, from one more output that carries data
+    let big = tag.starts_with("big");
+    let data: Vec<u8> = if big { cat(&[&[0; 8], b"\xfd", &49_000u16.to_le_bytes(), &[0x6a; 49_000]]) } else { vec![] };
     cat(&[
         b"\x02\x00\x00\x00\x01",
         &ZERO,
         &[0xff; 4],
         b"\x01\x51",
         &[0xff; 4],
-        b"\x02",
+        if big { b"\x03" } else { b"\x02" },
         &[0; 8],
         b"\x0a\x6a\x08",
         &[0; 8],
@@ -157,6 +164,7 @@ pub fn bundle_tx(tag: &str) -> Vec<u8> {
         b"\x19\x76\xa9\x14",
         &sha(tag.as_bytes())[..20],
         b"\x88\xac",
+        &data,
         &[0; 4],
     ])
 }

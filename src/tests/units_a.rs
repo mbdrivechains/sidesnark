@@ -640,7 +640,7 @@ pub mod talking_to_the_rules_program {
     fn a_large_block_and_a_program_that_talks_first() {
         let mut t = T::new();
         let p = format!("{}/chatty", t.d);
-        std::fs::write(&p, format!("#!/usr/bin/python3 -I\nimport sys, hashlib, os\nj = bytearray(os.read(0, 4096)); sys.stdout.write('x\\n' * 500000); sys.stdout.flush()\nwhile not j.endswith(b'\\ngo\\n'):\n    d = os.read(0, 65536)\n    if not d: break\n    j += d\nopen('{}/got', 'w').write(hashlib.sha256(j).hexdigest())\n", t.d)).unwrap();
+        std::fs::write(&p, format!("#!/usr/bin/python3 -I\nimport sys, hashlib, os\nj = bytearray(os.read(0, 4096)); sys.stdout.write(('x' * 1023 + '\\n') * 1000); sys.stdout.flush()\nwhile not j.endswith(b'\\ngo\\n'):\n    d = os.read(0, 65536)\n    if not d: break\n    j += d\nopen('{}/got', 'w').write(hashlib.sha256(j).hexdigest())\n", t.d)).unwrap();
         chmod(&p, 0o755);
         t.go("say('CANTTELL')");
         let mut cfg = t.cfg.clone().unwrap();

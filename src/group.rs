@@ -12,7 +12,7 @@
 
 use crate::checker::{Checker, Fail};
 use crate::json::{self, float, int, obj, s, Value};
-use crate::known::{known_status_all, known_vote_all, Want};
+use crate::known::{known_status_all, known_vote_all, vote_all, Want};
 use crate::util::{monotonic, round3};
 
 pub struct Group {
@@ -93,17 +93,48 @@ impl Group {
         }
     }
 
+    /// One cycle for every chain. Whether it ran to its end is kept (Checker::ok), and how many in a row failed after some chain's
+    /// judging worked (Checker::fails): after FAILED_BEATS of them, no heartbeat until one runs to its end again.
     pub fn cycle(&mut self) -> Result<(), Fail> {
-        if !self.multi {
-            return self.cs[0].cycle();
-        }
+        self.cs[0].judged = false;
+        let r = if self.multi { self.cycle_all() } else { self.cs[0].cycle() };
+        let c = &mut self.cs[0];
+        c.ok = r.is_ok();
+        c.fails = if c.ok {
+            0
+        } else if c.judged {
+            c.fails.saturating_add(1)
+        } else {
+            c.fails
+        };
+        r
+    }
+
+    fn cycle_all(&mut self) -> Result<(), Fail> {
         let t = monotonic();
         self.again = false;
         let n = self.cs.len();
+        // the takeover guard first: it uses nothing the chains judge, and no slow or failing stage after it may delay or skip it
+        let (takeovers, guard) = self.cs[0].guard_stage()?;
+        // a takeover that went through halts the chain whose slot it took, before it judges or votes
+        for i in 0..n {
+            let now = self.cs[0].holders.get(&self.cs[i].slot).cloned();
+            let r = self.cs[i].holder_check(now.as_ref());
+            self.chain_failed(i, r)?;
+        }
         for i in 0..n {
             let r = self.cs[i].follow_stage();
+            let worked = r.is_ok();
+            if worked {
+                self.cs[0].judged = true;
+            }
             self.chain_failed(i, r)?;
-            self.beat()?; // each chain's judging has its own time (its budget): the watchdog's wait is per chain
+            // each chain's judging has its own time (its budget): the watchdog's wait is per chain. After a failed cycle, a beat only
+            // for a chain whose judging worked, and only for FAILED_BEATS cycles in a row: one that keeps failing later must let the
+            // watchdog clear
+            if self.cs[0].ok || (worked && self.cs[0].may_beat()) {
+                self.beat()?;
+            }
         }
         let mut wants: Vec<Want> = vec![];
         let mut whys = vec![];
@@ -112,16 +143,7 @@ impl Group {
             wants.push((w, tx));
             whys.push(why);
         }
-        let voting = if self.cs[0].known.is_some() {
-            known_vote_all(&mut self.cs, &wants)?
-        } else {
-            let mut v = vec![];
-            for (i, (w, tx)) in wants.iter().enumerate() {
-                v.push(self.cs[i].vote(*w, tx.as_deref())?);
-            }
-            v
-        };
-        let (takeovers, guard) = self.cs[0].guard_stage()?;
+        let voting = if self.cs[0].known.is_some() { known_vote_all(&mut self.cs, &wants)? } else { vote_all(&mut self.cs, &wants, true)? };
         let known = known_status_all(&self.cs);
         let mut chains = vec![];
         for i in 0..n {
@@ -153,6 +175,9 @@ impl Group {
         std::fs::write(&tmp, json::dump(&st))
             .and_then(|_| std::fs::rename(&tmp, format!("{}/status.json", c.cfg.gdir)))
             .map_err(|e| Fail::Crash(format!("can't write its status: {}", e)))?;
+        for c in self.cs.iter_mut() {
+            c.switched = None; // this cycle acted on it
+        }
         self.beat()
     }
 }

@@ -297,6 +297,22 @@ fn slots_and(v: &[i64]) -> String {
     }
 }
 
+/// Each chain keeps its own folder, and none is the program's: checked by what the folders are on disk (device and inode), so a
+/// link or an odd spelling of one path can't make two chains share a record and delete each other's states
+fn one_folder_each(cs: &[Checker]) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let id = |d: &str| std::fs::metadata(d).map(|m| (m.dev(), m.ino())).map_err(|e| format!("can't look at {}: {}", d, e));
+    let mut seen = vec![(id(&cs[0].cfg.gdir)?, "the program's own folder".to_string())];
+    for c in cs {
+        let i = id(&c.dir)?;
+        if let Some((_, who)) = seen.iter().find(|(x, _)| *x == i) {
+            return Err(format!("slot {}: its folder ({}) is {}: each chain keeps its own record", c.slot, c.dir, who));
+        }
+        seen.push((i, format!("slot {}'s folder", c.slot)));
+    }
+    Ok(())
+}
+
 /// The checker's life, for every chain in the settings. Returns only how it ended.
 fn body(cfgs: Vec<Cfg>, multi: bool, rebuild: bool, settings: Option<(String, String)>) -> Fail {
     let poll = cfgs[0].poll;
@@ -305,11 +321,19 @@ fn body(cfgs: Vec<Cfg>, multi: bool, rebuild: bool, settings: Option<(String, St
         let rules = rules::Rules { cfg: cfg.rules.clone() };
         Checker::new(cfg.clone(), Box::new(Enforcer { addr: cfg.enforcer.clone() }), Box::new(rules), rebuild)
     };
-    // in a program of several chains, a chain's trouble at start says which chain
+    // in a program of several chains, a chain's trouble at start says which chain. A chain's own files (its folder, its record) that
+    // fail at start stop the program with the chain named, for the operator to fix or take out of "chains": not a crash restarted
+    // forever that never says which chain
     let named = |cfg: &Cfg, f: Fail| match f {
         Fail::Stop(e) if multi => Fail::Stop(format!("slot {}: {}", cfg.slot, e)),
+        Fail::Crash(e) if multi => Fail::Stop(format!("slot {}: {}. Fix this chain's folder, or take it out of \"chains\", and start again", cfg.slot, e)),
         f => f,
     };
+    // before any program runs, a verifier's pins job included: a clear stop, not CANTTELL for every block, and no crash's memory sent
+    // to a core-dump handler
+    if let Some(m) = sandbox::core_dump_risk() {
+        return Fail::Stop(m);
+    }
     let mut cs = vec![];
     let mut need: f64 = 0.0;
     for cfg in &cfgs {
@@ -347,10 +371,15 @@ fn body(cfgs: Vec<Cfg>, multi: bool, rebuild: bool, settings: Option<(String, St
         }
         // the heartbeat follows each chain's judging, so the longest one counts
         need = need.max(c.budget + 4.0 * cfg.rules.cpu_seconds + 5.0 + rules::ASK_WAIT);
+        // the start cleared every vote: a beat now tells a watchdog already clearing (the checker was down long) that one runs
+        // again, so it doesn't undo the first cycle's KNOWN or acks. Making a checker can take a while, so after each
+        c.beat_quietly();
         cs.push(c);
     }
-    if let Some(m) = sandbox::core_dump_risk() {
-        return Fail::Stop(m); // a clear stop, not CANTTELL for every block
+    if multi {
+        if let Err(e) = one_folder_each(&cs) {
+            return Fail::Stop(e);
+        }
     }
     if need > watchdog_seconds {
         out(&format!("careful: a slow block can take this checker {} s, and the watchdog waits only {} s", need as i64, watchdog_seconds as i64));
@@ -381,11 +410,18 @@ fn body(cfgs: Vec<Cfg>, multi: bool, rebuild: bool, settings: Option<(String, St
                 g.cycle()?;
                 seen = Some(tip);
             }
-            g.beat()
+            // no beat while the last cycle failed: it runs again at the next poll (seen is cleared below), and beats once it ends
+            if g.cs[0].ok {
+                g.beat()?;
+            }
+            Ok(())
         })();
         match step {
             Ok(()) => {}
             Err(Fail::Call(e)) => {
+                // the cycle runs again at the next poll, whatever the tip: a failed recheck (known mode's, say) isn't left until the
+                // next eCash block
+                seen = None;
                 // always a pause: an enforcer that refuses at once must not be asked in a tight loop
                 let t: String = e.0.chars().take(200).collect();
                 let o: String = e.0.chars().take(60).collect();
