@@ -52,10 +52,32 @@ pub struct Format {
     /// the header has a "bundle" field naming the chain's bundle, as FreeBank's does. Hand-overs need it too (known.rs,
     /// refuses_hand_over): it is what lets a checker match the bundle to the chain. Thunder's header doesn't.
     pub header_names_bundle: bool,
+    /// the eCash height this chain's blocks start at ("start"; 0, eCash's first block, when the file has none). Commitments in its slot
+    /// below it are another chain's, one that held the slot before: they are never fetched, and never counted for a hidden branch
+    /// (checker.rs, floor). Too low only counts more; too late leaves the chain's first blocks unreachable, so it never votes, and a
+    /// checked block below it stops the vote (checker.rs, start_too_late)
+    pub start: usize,
 }
 
 fn stop(w: &str) -> Stop {
     Stop(format!("data file: {}", w))
+}
+
+/// the most "start" may say: far past any eCash height, so a typo of a few digits too many is refused rather than read as a chain that
+/// never starts
+pub const MOST_START: usize = 100_000_000;
+
+/// "start", if the file has one: a whole number of eCash blocks from 0 to MOST_START
+fn start_of(d: &Value) -> Result<usize, Stop> {
+    let why = format!("start must be a whole number from 0 to {}", MOST_START);
+    match d.get("start") {
+        None => Ok(0),
+        Some(Value::Num(n)) => match n.parse::<usize>() {
+            Ok(v) if v <= MOST_START => Ok(v),
+            _ => Err(stop(&why)),
+        },
+        Some(_) => Err(stop(&why)),
+    }
 }
 
 impl Format {
@@ -67,7 +89,7 @@ impl Format {
             Some(_) => return Err(stop("an unknown kind")),
         }
         let mut keys: Vec<&str> = d.keys();
-        keys.retain(|k| *k != "state_bytes" && *k != "kind");
+        keys.retain(|k| *k != "state_bytes" && *k != "kind" && *k != "start");
         keys.sort();
         if keys != ["commitment", "genesis", "header", "name", "slot"] || !d.is_obj() {
             return Err(stop("unknown or missing entries"));
@@ -134,12 +156,15 @@ impl Format {
             return Err(stop("the tag is too long"));
         }
         let header_names_bundle = at.iter().any(|x| x.0 == "bundle");
-        Ok(Format { kind: Kind::FreeBank, slot, name, genesis, at, size: n, tag, cfields: cf, state_len, state_max: state_len, header_names_bundle })
+        let start = start_of(d)?;
+        Ok(Format { kind: Kind::FreeBank, slot, name, genesis, at, size: n, tag, cfields: cf, state_len, state_max: state_len, header_names_bundle, start })
     }
 
-    /// Thunder's kind: kind, slot, name, genesis (the parent its first block names by having none) and state_max_bytes, nothing else
+    /// Thunder's kind: kind, slot, name, genesis (the parent its first block names by having none) and state_max_bytes, and start if
+    /// it has one; nothing else
     fn thunder(d: &Value) -> Result<Format, Stop> {
         let mut keys: Vec<&str> = d.keys();
+        keys.retain(|k| *k != "start");
         keys.sort();
         if keys != ["genesis", "kind", "name", "slot", "state_max_bytes"] || !d.is_obj() {
             return Err(stop("unknown or missing entries"));
@@ -159,7 +184,8 @@ impl Format {
             },
             _ => return Err(stop(&why)),
         };
-        Ok(Format { kind: Kind::Thunder, slot, name, genesis, at: vec![], size: 0, tag: vec![], cfields: vec![], state_len: 32, state_max, header_names_bundle: false })
+        let start = start_of(d)?;
+        Ok(Format { kind: Kind::Thunder, slot, name, genesis, at: vec![], size: 0, tag: vec![], cfields: vec![], state_len: 32, state_max, header_names_bundle: false, start })
     }
 
     /// How long the header at the start of this block file is, or None if it can't be read. FreeBank's: the fixed size, if the file is
@@ -366,6 +392,24 @@ mod tests {
         for (a, b) in edits {
             assert!(Format::new(&parse(&FMT.replace(a, b)).unwrap()).is_err(), "{}", b);
         }
+    }
+    /// "start": where the chain's blocks begin on eCash. Optional for both kinds, 0 without it, and only a whole number in range
+    #[test]
+    fn reads_start() {
+        let with = |v: &str| FMT.replace("\"name\": \"sim\"", &format!("\"name\": \"sim\", \"start\": {}", v));
+        assert_eq!(Format::new(&parse(FMT).unwrap()).unwrap().start, 0);
+        for (v, want) in [("0", 0usize), ("9314", 9314), ("100000000", MOST_START)] {
+            assert_eq!(Format::new(&parse(&with(v)).unwrap()).unwrap().start, want, "{}", v);
+        }
+        for v in ["-1", "1.5", "1e3", "100000001", "\"9314\"", "null", "[9314]", "18446744073709551616"] {
+            // a number the JSON reader itself refuses is refused as well
+            assert!(parse(&with(v)).map(|d| Format::new(&d).is_err()).unwrap_or(true), "{}", v);
+        }
+        let th = |x: &str| format!(r#"{{"kind": "thunder", "slot": 2, "name": "t", "genesis": "{}", "state_max_bytes": 1000{}}}"#, "11".repeat(32), x);
+        assert_eq!(Format::new(&parse(&th("")).unwrap()).unwrap().start, 0);
+        assert_eq!(Format::new(&parse(&th(", \"start\": 77")).unwrap()).unwrap().start, 77);
+        assert!(Format::new(&parse(&th(", \"start\": -77")).unwrap()).is_err());
+        assert!(Format::new(&parse(&th(", \"begin\": 77")).unwrap()).is_err(), "still nothing else");
     }
     #[test]
     fn bundle_id() {

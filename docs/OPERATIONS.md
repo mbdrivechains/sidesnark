@@ -55,6 +55,9 @@ How SideSnark decides is in [DESIGN.md](DESIGN.md).
     sets live in this enforcer, so they count only in blocks built from its templates. Known mode also reads those templates
     (section 4);
   - both kept on 127.0.0.1. Neither asks for a password, so anything that can reach the gRPC port can change the miner's votes.
+  - best started without `--enable-wallet`. With it, the same password-free gRPC port also serves the enforcer's wallet. SideSnark
+    reads block files from outside sources, so a fault there could reach that wallet. If the enforcer must keep its wallet,
+    count the wallet as part of what SideSnark exposes.
 - **For each sidechain:** its rules program, its data file, and at least two sources of its blocks. Each sidechain's folder in
   [chains/](../chains) says where to get them.
 - **Disk:** little for FreeBank, whose state is a short fingerprint kept in the record. The record keeps the last 12,240 blocks, about
@@ -157,6 +160,18 @@ In the one-chain shape, these go at the top level. With `"chains"`, they go in e
 - Keep `min_lead` at 2 or more. A block that breaks the rules counts as zero, and one block per branch could be miscounted that way.
 - Leave `max_unmatched` some room. A commitment that nobody publishes can turn up for ordinary reasons, for example after an eCash
   reorganisation.
+- **A slot that held another sidechain before.** SideSnark can't tell that chain's old commitments from a hidden branch of this one,
+  so it pauses for good. The data file's `start` fixes that. It gives the eCash height where this chain's blocks begin, and SideSnark
+  ignores the slot's commitments below it: it never fetches them and never counts them. Take `start` from the chain's page or
+  release notes. Don't lower `min_lead` to get past the pause. That turns the check off for the chain's whole life.
+  - A `start` that is too low only counts more. One that is too late would hide commitments at the chain's beginning. SideSnark
+    catches a `start` past the chain's first checked block: on a fresh run the chain's first blocks are never fetched, nothing
+    after them can be checked, and it never votes (`waiting` shows `its parent isn't a checked block` for good). If a checked
+    block lies below `start`, the chain pauses with an ALARM (section 9). It can't catch a `start` that is still at or below the
+    chain's first block but after the chain's genesis went public: commitments someone made in that gap are ignored.
+  - **For the chain's publisher:** set `start` no later than the first eCash block after both of these: the genesis was made
+    public, and the slot's previous holder stopped committing. If unsure, set it lower. Publish a genesis only after the previous
+    holder has stopped.
 
 ### `rules`
 
@@ -328,6 +343,8 @@ The policy has no slot, so both modes also affect sidechains that SideSnark does
   proposes it. That happens at most once per `propose_every` blocks, and never again once eCash lists the bundle.
 - Thunder's own nodes propose Thunder's bundles. SideSnark only acks them.
 - If something else changes the policy or its acks, SideSnark puts them back and raises an ALARM.
+- Each ack it sets is logged (`voted for bundle ...`), and so is each of its own that it takes off, with the reason (`took its vote
+  off bundle ...: it no longer backs it`, or `eCash no longer lists it` once the bundle is paid, failed or gone).
 - **The catch:** `NONE` stops the enforcer's automatic votes for every sidechain, not only the ones SideSnark watches.
   - To back another sidechain, ack its bundles by ID. SideSnark leaves acks for other slots alone.
   - `NONE` also stays after SideSnark stops (section 10).
@@ -548,6 +565,7 @@ SideSnark writes `status.json` at the end of each round. In the one-chain shape,
 | `why` | One line: why it backs what it backs, or why not (section 9). |
 | `ran`, `blocks`, `bad` | Rules-program runs since the start; checked blocks it holds; blocks judged to break the rules. |
 | `waiting` | For each eCash block whose sidechain block isn't checked yet: why not (for example `nobody published the block`). |
+| `unnamed` | Bundles eCash lists for the slot that no block of the checked chain names (filled only when the checked chain is up to date). They get no vote (section 6, "The alarms"). |
 | `takeovers` | Pending takeovers of watched slots: `hash`, `acks`, `needs`, `blocks_left`, `backed_by_hand`. `null` if the guard's call failed. |
 | `guard` | `watching`, `holding NEW_SLOTS`, or `failed: <why>`. |
 | `known` | `null` in ack mode. In known mode: `state`, `why`, `until`, what the template `backs` and `proposes` for the slot, and the `bad` list. |
@@ -584,6 +602,7 @@ Messages are quoted by their first words.
 | `someone is paying to extend the sidechain with a block that breaks its rules: ...` | A committed block that the rules program judged invalid. SideSnark ignores it. Blocks built on it count as unmatched, so a run of them pauses the vote. | Tell the sidechain's developers if it keeps happening. |
 | `the sidechain switched to another branch, at height ...` | A sidechain reorganisation. Ack mode votes on. Known mode goes down. | Usually nothing. |
 | `the bundle changed from ... to ...: vote moved` | The checked chain now names another bundle, usually after a reorganisation. | Watch for repeats. |
+| `eCash lists bundle ... for slot N, which no block of the checked chain names: it gets no vote from this checker` | A bundle in the slot that the chain never asked for: someone else's, or one a sidechain reorganisation left behind. Said once per bundle, and only when the checked chain is up to date. SideSnark never votes for it; while it backs the chain's own bundle, that vote counts against this one. It fails on age unless others back it. | Check the chain's page for a reorganisation. If there was none, tell the chain's publisher: someone is listing bundles the chain didn't make. |
 | `the last ... commitments match no checked block` | A pause (section 9). | See section 9. |
 | `the enforcer's eCash tip went back to an older block` | A pause (section 9). | See section 9. |
 | `its record can't be trusted (...): starting again from the empty ledger` | The chain's record is damaged, was made with another program (expected after a new pin), or doesn't match eCash. The chain is re-run from genesis. | Nothing, unless it keeps happening. |
@@ -715,11 +734,15 @@ doesn't have to: sources run by other people are there so that it needn't.
 
 Start with three things: `why` in the chain's `status.json`, the `waiting` list, and `alarms.log`.
 
+A listed bundle that the chain never names doesn't pause anything: SideSnark gives it no vote and says so once (`eCash lists
+bundle ...`, section 6). `unnamed` in `status.json` lists them.
+
 | `why` | What it means | What to do |
 |---|---|---|
 | `no bundle is due`, `no block names the bundle yet`, `the bundle isn't buried deep enough yet`, `eCash already settled this bundle` | Normal: there is nothing to back yet. | Nothing. |
 | `paused: the last N commitments match no checked block` | SideSnark can't check the newest commitments. Either no source has those blocks, or someone is winning commitments for blocks that nobody publishes. | Look at `waiting`. If each entry says `nobody published the block`, check your sources, add another, and `touch <dir>/poke`. If the sidechain's own nodes don't have those blocks either, it's someone's hidden branch: wait. |
-| `paused: a hidden branch could be within N of this chain` (or `N longer than this chain`) | Too many unmatched commitments since the bundle's block for your `min_lead`. | The same checks. It clears as the checked chain grows. |
+| `paused: a hidden branch could be within N of this chain` (or `N longer than this chain`) | Too many unmatched commitments since the bundle's block for your `min_lead`. | The same checks. It clears as the checked chain grows. If it never clears and the slot held another sidechain before, the data file needs a `start` (section 3, "Choosing"). |
+| `paused: the data file's start (S) is too late: this chain's block N is committed in eCash block H ...` | A block SideSnark has checked lies below the data file's `start`, so commitments it should count are left out. | Check `start` against the chain's release. Pin a corrected data file, and restart. |
 | `the enforcer's eCash tip went back to an older block (...): waiting for it to move on` | The enforcer went back: a restart, a reindex or a reorganisation. | Wait. Check the enforcer. |
 | `the pinned program is only good to height N: pin a newer one` | The rules program's `last_height` has been reached. | Upgrade (section 7). |
 | `the rules program gave a broken answer (...)`, `the rules program's bundle is not the one the sidechain's blocks name` | The pinned program misbehaved. The chain abstains until a restart. | Check that the pin is the released file. Report it to the sidechain's project, and to us. |

@@ -698,6 +698,7 @@ pub fn known_vote_all(cs: &mut [Checker], wants: &[Want]) -> Result<Vec<bool>, C
         if let Some((_, id, _)) = there {
             cs[i].act("SetWithdrawalBundleAck", &obj(vec![("sidechainNumber", int(sl)), ("m6id", id.clone()), ("ack", Value::Bool(false))]), false)?;
             kn_mut(cs).stale.insert(sl, (h.clone(), tip.clone(), 0));
+            cs[i].say("info", &format!("took its ack off bundle {}: it no longer backs it", shown(&h)), None);
         }
         kn_mut(cs).rec.acked.retain(|(x, a)| !(*x == sl && *a == h));
         cs[0].known_keep();
@@ -733,6 +734,9 @@ pub fn known_vote_all(cs: &mut [Checker], wants: &[Want]) -> Result<Vec<bool>, C
             x
         }
     };
+    for i in 0..n {
+        cs[i].note_unnamed(&got[i].0);
+    }
     // the one rule, for every slot. A template that still backs an own ack just removed is passed, for a cached template's sake:
     // each such look counts toward UNCHECKED_MAX, and once eCash's tip has moved (a rebuilt template) it is a fault
     for i in 0..n {
@@ -772,6 +776,7 @@ pub fn known_vote_all(cs: &mut [Checker], wants: &[Want]) -> Result<Vec<bool>, C
                 if r.is_ok() {
                     kn_mut(cs).rec.acked.retain(|(x, _)| *x != sl);
                     cs[0].known_keep();
+                    cs[i].say("info", &format!("took its ack off bundle {}: eCash no longer lists it", shown(&h)), None);
                 }
             }
         }

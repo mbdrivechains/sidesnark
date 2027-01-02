@@ -944,6 +944,39 @@ mod voting {
         assert!(v.e().policy.ends_with("NONE"));
         assert_eq!(v.alarms(), 0);
     }
+    /// each vote it sets, and each of its own it takes off, is said once, with why (a stranger's removal is an ALARM instead)
+    #[test]
+    fn says_each_vote_it_sets_and_takes_off() {
+        let mut v = V::new();
+        let from = v.c.heard.as_ref().unwrap().len();
+        let said = |v: &V| -> Vec<String> { v.c.heard.as_ref().unwrap()[from..].iter().filter(|(k, _)| k == "info").map(|(_, t)| t.clone()).collect() };
+        let (sa, sb) = ("a".repeat(16), "b".repeat(16));
+        v.e().props = vec![a(), b()];
+        v.vote(Some(&a())).unwrap();
+        v.vote(Some(&a())).unwrap();
+        assert_eq!(said(&v), vec![format!("voted for bundle {} in slot 130", sa)], "a vote already there isn't said again");
+        v.vote(Some(&b())).unwrap();
+        v.e().props = vec![b()];
+        v.vote(Some(&b())).unwrap();
+        v.e().props = vec![];
+        v.vote(Some(&b())).unwrap();
+        v.vote(None).unwrap();
+        assert_eq!(
+            said(&v)[1..],
+            [
+                format!("took its vote off bundle {}: it no longer backs it", sa),
+                format!("voted for bundle {} in slot 130", sb),
+                format!("took its vote off bundle {}: eCash no longer lists it", sb),
+                // this world proposes (propose: true), and eCash shows no event for b here, so it is handed over again
+                format!("proposed bundle {}", sb),
+            ]
+        );
+        v.e().props = vec![a()];
+        v.vote(Some(&a())).unwrap();
+        v.c.abstain().unwrap();
+        assert_eq!(said(&v)[5..], [format!("voted for bundle {} in slot 130", sa), format!("took the vote off bundle {}: its vote call failed, so it abstains", sa)]);
+        assert_eq!(v.alarms(), 0);
+    }
     #[test]
     fn interference() {
         let mut v = V::new();
@@ -1046,7 +1079,7 @@ mod voting {
             v.c.eca.chain.pop();
         }
     }
-    /// #3's sweep: an answer about votes that doesn't read is the enforcer not answering, never the end of the checker
+    /// an answer about votes that doesn't read is the enforcer not answering, never the end of the checker
     #[test]
     fn odd_answers_are_failed_calls() {
         for (name, st) in [("acks a number", r#"{"explicitBundleAcks": 5}"#), ("an ack with no id", r#"{"explicitBundleAcks": [{"sidechainNumber": 130}]}"#), ("a list", "[]")] {

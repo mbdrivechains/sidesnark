@@ -337,7 +337,7 @@ impl Rules {
             if size > max_reply {
                 break 'talk Said::Stopped(Verdict::no("CANTTELL", "the program said too much"));
             }
-            // searched from where the last search ended, not from the start (#12's sweep)
+            // searched from where the last search ended, not from the start, so a long reply is read through once
             let mut from = 0usize;
             while let Some(nl) = buf[from.max(seen)..].iter().position(|&x| x == b'\n').map(|i| i + from.max(seen)) {
                 let l = plain(&buf[from..nl]);

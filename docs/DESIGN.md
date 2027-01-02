@@ -49,6 +49,8 @@ SideSnark backs a bundle only when all of these hold:
 - no branch it can't see could be ahead. SideSnark counts eCash commitments that match no checked block and keeps, over every
   possible split point, how far the checked branch leads. If the lead falls below `min_lead`, it pauses. Withholding blocks alone
   can't stall it, but outbidding the honest sidechain for most commitments can, for as long as the attacker keeps paying.
+  It counts from the eCash height where the chain begins (the data file's `start`), so a slot that held another sidechain before
+  doesn't leave that chain's commitments looking like a hidden branch.
 
 **No data, no vote.** If it can't check, it doesn't vote. Every failure on the way (a source down, a block missing, a rules
 program that crashes or times out) pauses that chain's vote rather than guessing.

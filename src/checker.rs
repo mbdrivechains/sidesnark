@@ -338,6 +338,13 @@ pub struct Checker {
     pub guard_trouble: Option<String>,      // why the takeover guard's last call failed, until one works again
     pub known: Option<crate::known::Known>, // known mode's state (known.rs), None in ack mode
     pub in_doubt: Option<String>,           // why deciding was in doubt this cycle: known mode goes down on it
+    /// the bundles the checked tip names (hex, raw order, as the enforcer's calls show them), and whether that tip is the latest
+    /// committed block: both set by decide(). note_unnamed says a listed bundle the chain doesn't name only then, so a catch-up never
+    /// calls the chain's own bundle a stranger's
+    pub named: Vec<String>,
+    pub current: bool,
+    /// the listed bundles for its slot that the checked chain doesn't name, as the last look found them (display order): status.json
+    pub unnamed: Vec<String>,
     /// the last cycle ran to its end. Until one does again, no heartbeat: a cycle that keeps failing after the judging must let the
     /// watchdog clear, not keep it quiet with beats from the judging (main.rs, group.rs)
     pub ok: bool,
@@ -535,6 +542,9 @@ impl Checker {
             guard_trouble: None,
             known: None,
             in_doubt: None,
+            named: vec![],
+            current: false,
+            unnamed: vec![],
             ok: true,
             fails: 0,
             judged: false,
@@ -1731,11 +1741,31 @@ impl Checker {
         }
     }
 
-    /// Where the eCash commitments that still count begin: at the base's own, once blocks below it are cut; else at eCash's first
-    /// block. An earlier one is a cut block's, or a branch's that left the chain below the base: it is never fetched again, and
-    /// never counted for a hidden branch
+    /// Where the eCash commitments that still count begin: at the base's own, once blocks below it are cut; else at the data file's
+    /// start, eCash's first block when it names none. An earlier one is a cut block's, a branch's that left the chain below the base, or
+    /// another chain's that held the slot before this one started: it is never fetched, and never counted for a hidden branch
     pub fn floor(&self) -> usize {
-        self.base.and_then(|b| self.blocks.get(&b)).and_then(|b| b.l1.as_ref()).and_then(|m| self.eca.pos.get(m).copied()).unwrap_or(0)
+        let base = self.base.and_then(|b| self.blocks.get(&b)).and_then(|b| b.l1.as_ref()).and_then(|m| self.eca.pos.get(m).copied()).unwrap_or(0);
+        base.max(self.f.start)
+    }
+
+    /// Some(why) when a checked block of this chain is committed below the data file's start: the start is too late, and the
+    /// commitments it leaves out could hide a branch. Blocks below it are never fetched, so this finds a record made before the start
+    /// was set or moved; a fresh run with a start that is too late never reaches the chain's first blocks, and never votes
+    fn start_too_late(&self) -> Option<String> {
+        if self.f.start == 0 {
+            return None;
+        }
+        let low = self
+            .blocks
+            .values()
+            .filter_map(|b| b.l1.as_ref().and_then(|m| self.eca.pos.get(m)).map(|p| (*p, b.height)))
+            .filter(|(p, _)| *p < self.f.start)
+            .min()?;
+        Some(format!(
+            "the data file's start ({}) is too late: this chain's block {} is committed in eCash block {}. Fix the start, or ask the chain's publisher",
+            self.f.start, low.1, low.0
+        ))
     }
 
     /// The highest checked block. On a tie, the one eCash committed to first: every checker then agrees, and nodes mostly saw that one
@@ -1774,12 +1804,21 @@ impl Checker {
     /// -> (bundle ID to back or None, its transaction, the reason)
     pub fn decide(&mut self) -> (Option<H32>, Option<Vec<u8>>, String) {
         self.in_doubt = None;
+        self.named.clear();
+        self.current = false;
         if let Some(w) = self.below_base() {
             self.in_doubt = Some(w.clone());
             return (None, None, w);
         }
         let tip = self.tip();
         let b = self.blocks[&tip].clone();
+        // every bundle the tip names, whatever its status: FreeBank's one, or Thunder's live ones
+        if let Some(u) = &b.bundle {
+            if let Ok(t) = strip_inputs(&u.tx) {
+                self.named.push(hex(&sha2(&t)));
+            }
+        }
+        self.named.extend(b.bundles.iter().map(|u| hex(&u.m6id)));
         let mut path: HashMap<Option<String>, H32> = HashMap::new();
         let mut h = Some(tip);
         while let Some(bx) = h.and_then(|x| self.blocks.get(&x).map(|b| (x, b))) {
@@ -1813,13 +1852,19 @@ impl Checker {
             self.in_doubt = Some(why.clone());
             return (None, None, why);
         }
+        if let Some(w) = self.start_too_late() {
+            self.say("ALARM", &w, Some("start too late".into()));
+            self.in_doubt = Some(w.clone());
+            return (None, None, format!("paused: {}", w));
+        }
         // commitments that could still be part of a valid branch: a block that itself breaks the rules can't
-        // from the base's own commitment on: earlier ones are cut blocks', or branches' that left the chain below the base
+        // from the floor on: earlier ones are cut blocks', branches' that left the chain below the base, or another chain's
         let marks: Vec<String> = self.eca.chain.iter().skip(self.floor()).filter(|m| self.eca.info[*m].commit.is_some() && !self.bad.contains_key(*m)).cloned().collect();
         let mut miss = 0usize;
         while miss < marks.len() && !path.contains_key(&Some(marks[marks.len() - 1 - miss].clone())) {
             miss += 1;
         }
+        self.current = miss == 0 && !marks.is_empty();
         if miss as i64 >= self.cfg.max_unmatched {
             let last = marks.last().cloned().unwrap_or_default();
             let w = self.why.get(&last).cloned().unwrap_or_else(|| "another branch".into());
@@ -1974,12 +2019,34 @@ impl Checker {
                 let sc = dget(x, "sidechainNumber")?.map(|v| v.as_int().ok_or_else(|| odd("ValueError a slot that isn't a number"))).transpose()?.unwrap_or(0);
                 if sc == self.slot {
                     let id = dget(x, "m6id")?.ok_or_else(|| odd("KeyError 'm6id'"))?.clone();
+                    let shown = dget(&id, "hex")?.and_then(|h| h.as_str()).and_then(|h| unhex(h).ok()).map(|b| disp(&b)).unwrap_or_default();
                     self.act("SetWithdrawalBundleAck", &obj(vec![("sidechainNumber", int(self.slot)), ("m6id", id), ("ack", Value::Bool(false))]), false)?;
+                    self.say("info", &format!("took the vote off bundle {}: its vote call failed, so it abstains", shown.chars().take(16).collect::<String>()), None);
                 }
             }
         }
         self.set = Some(HashSet::new());
         Ok(())
+    }
+
+    /// Each bundle eCash lists for its slot that no block of the checked chain names is said once, as an ALARM: it gets no vote from
+    /// this checker (someone's bundle that pays what the chain never asked for, or one a sidechain reorganisation left behind). Only
+    /// when the checked tip is the latest committed block (decide sets `current`), so a catch-up never names the chain's own bundle
+    pub fn note_unnamed(&mut self, listed: &[String]) {
+        if !self.current {
+            return;
+        }
+        let mut now = vec![];
+        for p in listed {
+            if self.named.contains(p) {
+                continue;
+            }
+            let shown = unhex(p).map(|b| disp(&b)).unwrap_or_else(|_| p.clone());
+            let t = format!("eCash lists bundle {} for slot {}, which no block of the checked chain names: it gets no vote from this checker", shown.chars().take(16).collect::<String>(), self.slot);
+            self.say("ALARM", &t, Some(format!("unnamed {}", p)));
+            now.push(shown);
+        }
+        self.unnamed = now;
     }
 
     pub fn vote(&mut self, want: Option<H32>, tx: Option<&[u8]>) -> Result<bool, CallFailed> {
@@ -2015,6 +2082,7 @@ impl Checker {
                 props.push(dget(id, "hex")?.and_then(|h| h.as_str()).ok_or_else(|| odd("KeyError 'hex'"))?.to_string());
             }
         }
+        self.note_unnamed(&props);
         let w = want.map(|x| hex(&x));
         let listed = w.as_ref().map(|w| props.contains(w)).unwrap_or(false);
         for a in &acks {
@@ -2026,6 +2094,12 @@ impl Checker {
                     }
                 }
                 self.act("SetWithdrawalBundleAck", &obj(vec![("sidechainNumber", int(self.slot)), ("m6id", json::hexv(a)), ("ack", Value::Bool(false))]), false)?;
+                // its own vote taken off: said once it is off, as the vote itself is (a stranger's was said above)
+                if self.set.as_ref().map(|s| s.contains(a)).unwrap_or(false) {
+                    let shown = unhex(a).map(|b| disp(&b)).map_err(|e| odd(&format!("ValueError {}", e)))?;
+                    let why = if Some(a) != w.as_ref() { "it no longer backs it" } else { "eCash no longer lists it" };
+                    self.say("info", &format!("took its vote off bundle {}: {}", shown.chars().take(16).collect::<String>(), why), None);
+                }
             }
         }
         if let (Some(w), true) = (&w, listed) {
@@ -2034,6 +2108,7 @@ impl Checker {
                     self.say("ALARM", &format!("someone removed the vote for {}: put back", &disp(&want.unwrap())[..16]), None);
                 }
                 self.act("SetWithdrawalBundleAck", &obj(vec![("sidechainNumber", int(self.slot)), ("m6id", json::hexv(w)), ("ack", Value::Bool(true))]), true)?;
+                self.say("info", &format!("voted for bundle {} in slot {}", &disp(&want.unwrap())[..16], self.slot), None);
             }
             self.set = Some([w.clone()].into_iter().collect());
         } else {
@@ -2412,6 +2487,7 @@ impl Checker {
             ("backing", want.map(|x| s(&disp(&x))).unwrap_or(Value::Null)),
             ("voting", Value::Bool(voting)),
             ("why", s(why)),
+            ("unnamed", Value::Arr(self.unnamed.iter().map(|x| s(x)).collect())),
             ("ran", int(self.ran as i64)),
             ("blocks", int(self.blocks.len() as i64 - 1)),
             ("bad", int(self.bad.len() as i64)),

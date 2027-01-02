@@ -18,6 +18,11 @@ it against what eCash lists.
  "commitment": {"hash": "sha256d", "tag": "FreeBank BMM commitment", "fields": ["version", "prev", "merkle", "bundle"]}}
 ```
 
+  A chain on a slot that held another sidechain before also has `"start"`: the eCash height where its blocks begin (the guide,
+  section 3). Each FreeBank network's data file has one if it needs it. Its publisher sets it no later than the first eCash block
+  after both the genesis was made public and the slot's previous holder stopped committing, lower if unsure, and publishes a
+  genesis only after the previous holder has stopped.
+
 - **Sources** that publish FreeBank's blocks with evidence. FreeBank's feed build of its node, which writes them, will be published
   separately; any operator can then run one and serve the folder over HTTP. Use at least two independent sources.
 
